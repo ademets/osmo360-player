@@ -44,6 +44,94 @@ struct Vec3 {
     float z = 0.0f;
 };
 
+Vec3 operator+(Vec3 a, Vec3 b) {
+    return {a.x + b.x, a.y + b.y, a.z + b.z};
+}
+
+Vec3 operator-(Vec3 a, Vec3 b) {
+    return {a.x - b.x, a.y - b.y, a.z - b.z};
+}
+
+Vec3 operator*(Vec3 v, float s) {
+    return {v.x * s, v.y * s, v.z * s};
+}
+
+float dot(Vec3 a, Vec3 b) {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+Vec3 cross(Vec3 a, Vec3 b) {
+    return {
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x
+    };
+}
+
+Vec3 normalize(Vec3 v) {
+    const float len = std::sqrt(std::max(dot(v, v), 0.000001f));
+    return {v.x / len, v.y / len, v.z / len};
+}
+
+struct Mat4 {
+    std::array<float, 16> m{};
+
+    float& at(int row, int col) {
+        return m[static_cast<std::size_t>(col * 4 + row)];
+    }
+
+    float at(int row, int col) const {
+        return m[static_cast<std::size_t>(col * 4 + row)];
+    }
+};
+
+Mat4 multiply(const Mat4& a, const Mat4& b) {
+    Mat4 out;
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 4; ++col) {
+            float value = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                value += a.at(row, k) * b.at(k, col);
+            }
+            out.at(row, col) = value;
+        }
+    }
+    return out;
+}
+
+Mat4 perspective(float fov_y_radians, float aspect, float near_z, float far_z) {
+    const float f = 1.0f / std::tan(fov_y_radians * 0.5f);
+    Mat4 out;
+    out.at(0, 0) = f / aspect;
+    out.at(1, 1) = f;
+    out.at(2, 2) = (far_z + near_z) / (near_z - far_z);
+    out.at(2, 3) = (2.0f * far_z * near_z) / (near_z - far_z);
+    out.at(3, 2) = -1.0f;
+    return out;
+}
+
+Mat4 look_at(Vec3 eye, Vec3 center, Vec3 up_hint) {
+    const Vec3 f = normalize(center - eye);
+    const Vec3 s = normalize(cross(f, up_hint));
+    const Vec3 u = cross(s, f);
+
+    Mat4 out;
+    out.at(0, 0) = s.x;
+    out.at(0, 1) = s.y;
+    out.at(0, 2) = s.z;
+    out.at(0, 3) = -dot(s, eye);
+    out.at(1, 0) = u.x;
+    out.at(1, 1) = u.y;
+    out.at(1, 2) = u.z;
+    out.at(1, 3) = -dot(u, eye);
+    out.at(2, 0) = -f.x;
+    out.at(2, 1) = -f.y;
+    out.at(2, 2) = -f.z;
+    out.at(2, 3) = dot(f, eye);
+    out.at(3, 3) = 1.0f;
+    return out;
+}
+
 struct FrameImage {
     int width = 0;
     int height = 0;
@@ -995,68 +1083,212 @@ Vec3 view_direction(double yaw, double pitch) {
     return {sy * cp, -sp, cy * cp};
 }
 
-void draw_orientation_widget(
-    OverlayRenderer& overlay,
-    int screen_w,
-    int screen_h,
-    double yaw,
-    double pitch) {
-    const float size = 150.0f;
-    const float margin = 12.0f;
-    const float x = static_cast<float>(screen_w) - size - margin;
-    const float y = margin;
-    const float cx = x + size * 0.5f;
-    const float cy = y + size * 0.5f;
-    const float r = size * 0.38f;
+const char* orientation_vertex_shader = R"GLSL(
+#version 330 core
+layout (location = 0) in vec3 position;
+layout (location = 1) in vec4 vertex_color;
+uniform mat4 mvp;
+out vec4 color_in;
+void main() {
+    color_in = vertex_color;
+    gl_Position = mvp * vec4(position, 1.0);
+}
+)GLSL";
 
-    overlay.rect(x, y, size, size, {0.02f, 0.025f, 0.03f, 0.60f}, screen_w, screen_h);
+const char* orientation_fragment_shader = R"GLSL(
+#version 330 core
+in vec4 color_in;
+out vec4 color;
+void main() {
+    color = color_in;
+}
+)GLSL";
 
-    auto project = [&](Vec3 p) -> std::pair<float, float> {
-        // Mild pseudo-3D projection keeps all rings visible without needing a depth buffer.
-        const float scale = 1.0f / (1.35f - p.z * 0.25f);
-        return {cx + p.x * r * scale, cy - p.y * r * scale};
+class OrientationRenderer {
+public:
+    struct Vertex {
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+        float r = 1.0f;
+        float g = 1.0f;
+        float b = 1.0f;
+        float a = 1.0f;
     };
 
-    auto circle = [&](int plane) {
-        std::vector<float> pts;
+    OrientationRenderer() {
+        program_ = link_program(orientation_vertex_shader, orientation_fragment_shader);
+        glGenVertexArrays(1, &vao_);
+        glGenBuffers(1, &vbo_);
+    }
+
+    void destroy() {
+        if (vbo_) {
+            glDeleteBuffers(1, &vbo_);
+            vbo_ = 0;
+        }
+        if (vao_) {
+            glDeleteVertexArrays(1, &vao_);
+            vao_ = 0;
+        }
+        if (program_) {
+            glDeleteProgram(program_);
+            program_ = 0;
+        }
+    }
+
+    void draw(OverlayRenderer& overlay, int screen_w, int screen_h, double yaw, double pitch) {
+        const int size = 172;
+        const int margin = 12;
+        const int x = std::max(screen_w - size - margin, margin);
+        const int top_y = margin;
+        const int y = std::max(screen_h - size - top_y, margin);
+
+        overlay.rect(
+            static_cast<float>(x),
+            static_cast<float>(top_y),
+            static_cast<float>(size),
+            static_cast<float>(size),
+            {0.02f, 0.025f, 0.03f, 0.62f},
+            screen_w,
+            screen_h);
+
+        GLint previous_viewport[4]{};
+        glGetIntegerv(GL_VIEWPORT, previous_viewport);
+        const GLboolean depth_was_enabled = glIsEnabled(GL_DEPTH_TEST);
+
+        glViewport(x, y, size, size);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glClear(GL_DEPTH_BUFFER_BIT);
+
+        const Mat4 proj = perspective(45.0f * 3.14159265358979323846f / 180.0f, 1.0f, 0.1f, 10.0f);
+        const Mat4 view = look_at({2.2f, 1.5f, 2.6f}, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+        const Mat4 mvp = multiply(proj, view);
+
+        draw_geometry(sphere_cage(), mvp, GL_LINES, 1.25f);
+        draw_geometry(axis_rings(), mvp, GL_LINES, 2.5f);
+        draw_geometry(axis_rods(), mvp, GL_LINES, 2.0f);
+        draw_geometry(view_arrow(view_direction(yaw, pitch)), mvp, GL_LINES, 4.0f);
+
+        if (!depth_was_enabled) {
+            glDisable(GL_DEPTH_TEST);
+        }
+        glViewport(previous_viewport[0], previous_viewport[1], previous_viewport[2], previous_viewport[3]);
+    }
+
+private:
+    static void push_line(std::vector<Vertex>& out, Vec3 a, Vec3 b, std::array<float, 4> color) {
+        out.push_back({a.x, a.y, a.z, color[0], color[1], color[2], color[3]});
+        out.push_back({b.x, b.y, b.z, color[0], color[1], color[2], color[3]});
+    }
+
+    static void push_polyline(std::vector<Vertex>& out, const std::vector<Vec3>& points, std::array<float, 4> color) {
+        for (std::size_t i = 1; i < points.size(); ++i) {
+            push_line(out, points[i - 1], points[i], color);
+        }
+    }
+
+    static std::vector<Vec3> circle_points(int plane, float radius = 1.0f, float offset = 0.0f) {
+        std::vector<Vec3> points;
+        points.reserve(97);
         for (int i = 0; i <= 96; ++i) {
             const float t = static_cast<float>(i) / 96.0f * 2.0f * 3.14159265358979323846f;
-            Vec3 p;
+            const float c = std::cos(t) * radius;
+            const float s = std::sin(t) * radius;
             if (plane == 0) {
-                p = {0.0f, static_cast<float>(std::cos(t)), static_cast<float>(std::sin(t))};
+                points.push_back({offset, c, s});
             } else if (plane == 1) {
-                p = {static_cast<float>(std::cos(t)), 0.0f, static_cast<float>(std::sin(t))};
+                points.push_back({c, offset, s});
             } else {
-                p = {static_cast<float>(std::cos(t)), static_cast<float>(std::sin(t)), 0.0f};
+                points.push_back({c, s, offset});
             }
-            const auto [px, py] = project(p);
-            pts.push_back(px);
-            pts.push_back(py);
         }
-        return pts;
-    };
+        return points;
+    }
 
-    overlay.line_strip(circle(0), {1.0f, 0.18f, 0.18f, 0.9f}, screen_w, screen_h, 2.0f);
-    overlay.line_strip(circle(1), {0.20f, 0.95f, 0.30f, 0.9f}, screen_w, screen_h, 2.0f);
-    overlay.line_strip(circle(2), {0.20f, 0.45f, 1.0f, 0.9f}, screen_w, screen_h, 2.0f);
+    static std::vector<Vertex> sphere_cage() {
+        std::vector<Vertex> out;
+        const std::array<float, 4> color{0.72f, 0.82f, 0.92f, 0.28f};
+        push_polyline(out, circle_points(0), color);
+        push_polyline(out, circle_points(1), color);
+        push_polyline(out, circle_points(2), color);
+        for (float offset : {-0.55f, 0.55f}) {
+            const float radius = std::sqrt(1.0f - offset * offset);
+            push_polyline(out, circle_points(0, radius, offset), color);
+            push_polyline(out, circle_points(1, radius, offset), color);
+            push_polyline(out, circle_points(2, radius, offset), color);
+        }
+        return out;
+    }
 
-    const Vec3 dir = view_direction(yaw, pitch);
-    const auto [tx, ty] = project(dir);
-    overlay.lines({cx, cy, tx, ty}, {1.0f, 0.92f, 0.25f, 1.0f}, screen_w, screen_h, 4.0f);
+    static std::vector<Vertex> axis_rings() {
+        std::vector<Vertex> out;
+        push_polyline(out, circle_points(0, 1.03f), {1.0f, 0.16f, 0.16f, 0.95f});
+        push_polyline(out, circle_points(1, 1.03f), {0.16f, 1.0f, 0.30f, 0.95f});
+        push_polyline(out, circle_points(2, 1.03f), {0.18f, 0.46f, 1.0f, 0.95f});
+        return out;
+    }
 
-    const float dx = tx - cx;
-    const float dy = ty - cy;
-    const float len = std::max(std::sqrt(dx * dx + dy * dy), 0.001f);
-    const float nx = -dy / len;
-    const float ny = dx / len;
-    const float hx = dx / len;
-    const float hy = dy / len;
-    const float head = 12.0f;
-    overlay.lines({
-        tx, ty, tx - hx * head + nx * head * 0.45f, ty - hy * head + ny * head * 0.45f,
-        tx, ty, tx - hx * head - nx * head * 0.45f, ty - hy * head - ny * head * 0.45f
-    }, {1.0f, 0.92f, 0.25f, 1.0f}, screen_w, screen_h, 3.0f);
-}
+    static std::vector<Vertex> axis_rods() {
+        std::vector<Vertex> out;
+        push_line(out, {-1.12f, 0.0f, 0.0f}, {1.12f, 0.0f, 0.0f}, {1.0f, 0.16f, 0.16f, 0.75f});
+        push_line(out, {0.0f, -1.12f, 0.0f}, {0.0f, 1.12f, 0.0f}, {0.16f, 1.0f, 0.30f, 0.75f});
+        push_line(out, {0.0f, 0.0f, -1.12f}, {0.0f, 0.0f, 1.12f}, {0.18f, 0.46f, 1.0f, 0.75f});
+        return out;
+    }
+
+    static std::vector<Vertex> view_arrow(Vec3 dir) {
+        std::vector<Vertex> out;
+        dir = normalize(dir);
+        Vec3 side = normalize(cross(dir, {0.0f, 1.0f, 0.0f}));
+        if (std::abs(dot(side, side)) < 0.01f) {
+            side = {1.0f, 0.0f, 0.0f};
+        }
+        Vec3 up = normalize(cross(side, dir));
+        const Vec3 tip = dir * 1.18f;
+        const Vec3 base = dir * 0.82f;
+        const Vec3 wing_a = base + side * 0.14f + up * 0.08f;
+        const Vec3 wing_b = base - side * 0.14f + up * 0.08f;
+        const Vec3 wing_c = base + side * 0.14f - up * 0.08f;
+        const Vec3 wing_d = base - side * 0.14f - up * 0.08f;
+        const std::array<float, 4> shaft{1.0f, 0.94f, 0.18f, 1.0f};
+        const std::array<float, 4> head{1.0f, 1.0f, 0.86f, 1.0f};
+        push_line(out, {0.0f, 0.0f, 0.0f}, tip, shaft);
+        push_line(out, tip, wing_a, head);
+        push_line(out, tip, wing_b, head);
+        push_line(out, tip, wing_c, head);
+        push_line(out, tip, wing_d, head);
+        return out;
+    }
+
+    void draw_geometry(const std::vector<Vertex>& vertices, const Mat4& mvp, GLenum mode, float line_width) {
+        if (vertices.empty()) {
+            return;
+        }
+
+        GLfloat previous_line_width = 1.0f;
+        glGetFloatv(GL_LINE_WIDTH, &previous_line_width);
+        glLineWidth(line_width);
+
+        glUseProgram(program_);
+        glUniformMatrix4fv(glGetUniformLocation(program_, "mvp"), 1, GL_FALSE, mvp.m.data());
+        glBindVertexArray(vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo_);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(Vertex)), vertices.data(), GL_DYNAMIC_DRAW);
+        glEnableVertexAttribArray(0);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex), nullptr);
+        glEnableVertexAttribArray(1);
+        glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, sizeof(Vertex), reinterpret_cast<void*>(3 * sizeof(float)));
+        glDrawArrays(mode, 0, static_cast<GLsizei>(vertices.size()));
+
+        glLineWidth(previous_line_width);
+    }
+
+    GLuint program_ = 0;
+    GLuint vao_ = 0;
+    GLuint vbo_ = 0;
+};
 
 const char* vertex_shader = R"GLSL(
 #version 330 core
@@ -1193,6 +1425,7 @@ int main(int argc, char** argv) {
         glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
         glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
         glfwWindowHint(GLFW_CONTEXT_CREATION_API, GLFW_EGL_CONTEXT_API);
+        glfwWindowHint(GLFW_DEPTH_BITS, 24);
         GLFWwindow* window = glfwCreateWindow(1280, 720, "osmo360-player", nullptr, nullptr);
         if (!window) {
             throw std::runtime_error("Could not create GLFW window");
@@ -1212,6 +1445,7 @@ int main(int argc, char** argv) {
         upload_texture(tex1, lens1);
         check_gl("initial texture upload");
         OverlayRenderer overlay;
+        OrientationRenderer orientation;
         TextRenderer text(16);
 
         glUseProgram(program);
@@ -1369,7 +1603,7 @@ int main(int argc, char** argv) {
                     draw_text_block_corner(text, overlay, render_stats_lines(timings, gpu_stats), 0, width, height);
                 }
                 if (show_orientation) {
-                    draw_orientation_widget(overlay, width, height, yaw, pitch);
+                    orientation.draw(overlay, width, height, yaw, pitch);
                 }
                 if (show_playback) {
                     const double current_time = std::max(lens0.pts_seconds, lens1.pts_seconds);
@@ -1390,6 +1624,7 @@ int main(int argc, char** argv) {
         }
 
         text.destroy();
+        orientation.destroy();
         overlay.destroy();
         glDeleteVertexArrays(1, &vao);
         glDeleteTextures(1, &tex0);
