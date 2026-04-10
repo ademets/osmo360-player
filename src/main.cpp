@@ -1028,6 +1028,22 @@ std::string two_decimal(double value) {
     return out.str();
 }
 
+std::string signed_two_decimal(double value) {
+    std::ostringstream out;
+    out << std::showpos << std::fixed << std::setprecision(2) << value;
+    return out.str();
+}
+
+std::string signed_one_decimal(double value) {
+    std::ostringstream out;
+    out << std::showpos << std::fixed << std::setprecision(1) << value;
+    return out.str();
+}
+
+double radians_to_degrees(double radians) {
+    return radians * 180.0 / 3.14159265358979323846;
+}
+
 std::vector<std::string> render_stats_lines(const FrameTimings& timings, const GpuStats& gpu) {
     std::vector<std::string> lines{
         "render / hardware",
@@ -1081,6 +1097,18 @@ Vec3 view_direction(double yaw, double pitch) {
     const float cp = static_cast<float>(std::cos(pitch));
     const float sp = static_cast<float>(std::sin(pitch));
     return {sy * cp, -sp, cy * cp};
+}
+
+std::vector<std::string> orientation_lines(double yaw, double pitch, double roll, double fov_y) {
+    const Vec3 dir = view_direction(yaw, pitch);
+    return {
+        "orientation",
+        "x/y/z " + signed_two_decimal(dir.x) + " " + signed_two_decimal(dir.y) + " " + signed_two_decimal(dir.z),
+        "yaw  " + signed_one_decimal(radians_to_degrees(yaw)) + " deg",
+        "tilt " + signed_one_decimal(radians_to_degrees(pitch)) + " deg",
+        "roll " + signed_one_decimal(radians_to_degrees(roll)) + " deg",
+        "fov  " + one_decimal(fov_y) + " deg"
+    };
 }
 
 const char* orientation_vertex_shader = R"GLSL(
@@ -1137,19 +1165,48 @@ public:
         }
     }
 
-    void draw(OverlayRenderer& overlay, int screen_w, int screen_h, double yaw, double pitch) {
-        const int size = 172;
+    void draw(OverlayRenderer& overlay, TextRenderer& text, int screen_w, int screen_h, double yaw, double pitch, double roll, double fov_y) {
+        const auto lines = orientation_lines(yaw, pitch, roll, fov_y);
+        const float scale = screen_w < 340 ? 0.58f : 0.66f;
+        const float text_w = text_block_width(text, lines, scale);
+        const float line_h = text.line_height(scale);
+        const int text_h = static_cast<int>(std::ceil(line_h * static_cast<float>(lines.size())));
+        const int accent_w = 3;
+        const int pad_x = 10;
+        const int pad_y = 10;
+        const int gap = 10;
         const int margin = 12;
-        const int x = std::max(screen_w - size - margin, margin);
+        const int max_panel_w = std::max(screen_w - margin * 2, 180);
+        const int max_panel_h = std::max(screen_h - margin * 2, 120);
+        const int text_side_w = static_cast<int>(std::ceil(text_w));
+        int sphere_size = 132;
+        const int available_sphere_w = max_panel_w - accent_w - pad_x * 2 - gap - text_side_w;
+        sphere_size = std::clamp(std::min(sphere_size, available_sphere_w), 82, 132);
+        sphere_size = std::min(sphere_size, std::max(max_panel_h - pad_y * 2, 82));
+
+        const int panel_w = std::min(max_panel_w, accent_w + pad_x * 2 + text_side_w + gap + sphere_size);
+        const int panel_h = std::min(max_panel_h, std::max(text_h + pad_y * 2, sphere_size + pad_y * 2));
+        const int x = std::max(screen_w - panel_w - margin, margin);
         const int top_y = margin;
-        const int y = std::max(screen_h - size - top_y, margin);
+        const int text_x = x + accent_w + pad_x;
+        const int viewport_x = text_x + text_side_w + gap;
+        const int viewport_top_y = top_y + (panel_h - sphere_size) / 2;
+        const int viewport_y = std::max(screen_h - viewport_top_y - sphere_size, margin);
 
         overlay.rect(
             static_cast<float>(x),
             static_cast<float>(top_y),
-            static_cast<float>(size),
-            static_cast<float>(size),
+            static_cast<float>(panel_w),
+            static_cast<float>(panel_h),
             {0.02f, 0.025f, 0.03f, 0.62f},
+            screen_w,
+            screen_h);
+        overlay.rect(
+            static_cast<float>(x),
+            static_cast<float>(top_y),
+            3.0f,
+            static_cast<float>(panel_h),
+            {1.0f, 0.92f, 0.25f, 0.85f},
             screen_w,
             screen_h);
 
@@ -1157,7 +1214,7 @@ public:
         glGetIntegerv(GL_VIEWPORT, previous_viewport);
         const GLboolean depth_was_enabled = glIsEnabled(GL_DEPTH_TEST);
 
-        glViewport(x, y, size, size);
+        glViewport(viewport_x, viewport_y, sphere_size, sphere_size);
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(GL_LEQUAL);
         glClear(GL_DEPTH_BUFFER_BIT);
@@ -1175,6 +1232,19 @@ public:
             glDisable(GL_DEPTH_TEST);
         }
         glViewport(previous_viewport[0], previous_viewport[1], previous_viewport[2], previous_viewport[3]);
+
+        float baseline = static_cast<float>(top_y + pad_y) + line_h * 0.82f;
+        for (const auto& line : lines) {
+            text.draw_line(
+                line,
+                static_cast<float>(text_x),
+                baseline,
+                scale,
+                {0.92f, 0.96f, 0.98f, 0.96f},
+                screen_w,
+                screen_h);
+            baseline += text.line_height(scale);
+        }
     }
 
 private:
@@ -1603,7 +1673,7 @@ int main(int argc, char** argv) {
                     draw_text_block_corner(text, overlay, render_stats_lines(timings, gpu_stats), 0, width, height);
                 }
                 if (show_orientation) {
-                    orientation.draw(overlay, width, height, yaw, pitch);
+                    orientation.draw(overlay, text, width, height, yaw, pitch, roll, fov_y);
                 }
                 if (show_playback) {
                     const double current_time = std::max(lens0.pts_seconds, lens1.pts_seconds);
