@@ -322,6 +322,7 @@ struct FrameTimings {
     double draw_ms = 0.0;
     double swap_ms = 0.0;
     double fps = 0.0;
+    double video_fps = 0.0;
     std::string video_path = "cpu-yuv-shader";
 };
 
@@ -376,6 +377,85 @@ struct BenchmarkStats {
     double average(double value) const {
         return frames > 0 ? value / static_cast<double>(frames) : 0.0;
     }
+};
+
+struct LiveStatsWindow {
+    using Clock = std::chrono::steady_clock;
+
+    explicit LiveStatsWindow(Clock::time_point start) : window_start(start) {}
+
+    void add(const FrameTimings& timings, bool presented_new_frame) {
+        ++render_frames;
+        draw_ms += timings.draw_ms;
+        swap_ms += timings.swap_ms;
+        if (presented_new_frame) {
+            ++video_frames;
+            decode_ms += timings.decode_ms;
+            demux_ms += timings.demux_ms;
+            send_ms += timings.send_ms;
+            receive_ms += timings.receive_ms;
+            transfer_ms += timings.transfer_ms;
+            frame_ref_ms += timings.frame_ref_ms;
+            upload_ms += timings.upload_ms;
+        }
+    }
+
+    bool ready(Clock::time_point now) const {
+        return std::chrono::duration<double>(now - window_start).count() >= 0.25;
+    }
+
+    FrameTimings publish(Clock::time_point now, const std::string& path_label) {
+        const double elapsed = std::max(std::chrono::duration<double>(now - window_start).count(), 0.000001);
+        FrameTimings result;
+        result.video_path = path_label;
+        result.fps = static_cast<double>(render_frames) / elapsed;
+        result.video_fps = static_cast<double>(video_frames) / elapsed;
+        result.frame_ms = render_frames > 0 ? elapsed * 1000.0 / static_cast<double>(render_frames) : 0.0;
+        result.draw_ms = average(draw_ms, render_frames);
+        result.swap_ms = average(swap_ms, render_frames);
+        result.decode_ms = average(decode_ms, video_frames);
+        result.demux_ms = average(demux_ms, video_frames);
+        result.send_ms = average(send_ms, video_frames);
+        result.receive_ms = average(receive_ms, video_frames);
+        result.transfer_ms = average(transfer_ms, video_frames);
+        result.frame_ref_ms = average(frame_ref_ms, video_frames);
+        result.upload_ms = average(upload_ms, video_frames);
+        reset(now);
+        return result;
+    }
+
+private:
+    static double average(double value, int count) {
+        return count > 0 ? value / static_cast<double>(count) : 0.0;
+    }
+
+    void reset(Clock::time_point start) {
+        window_start = start;
+        render_frames = 0;
+        video_frames = 0;
+        decode_ms = 0.0;
+        demux_ms = 0.0;
+        send_ms = 0.0;
+        receive_ms = 0.0;
+        transfer_ms = 0.0;
+        frame_ref_ms = 0.0;
+        upload_ms = 0.0;
+        draw_ms = 0.0;
+        swap_ms = 0.0;
+    }
+
+    Clock::time_point window_start;
+    int render_frames = 0;
+    int video_frames = 0;
+    double decode_ms = 0.0;
+    double demux_ms = 0.0;
+    double send_ms = 0.0;
+    double receive_ms = 0.0;
+    double transfer_ms = 0.0;
+    double frame_ref_ms = 0.0;
+    double upload_ms = 0.0;
+    double draw_ms = 0.0;
+    double swap_ms = 0.0;
 };
 
 struct ViewBasis {
@@ -1535,10 +1615,11 @@ double radians_to_degrees(double radians) {
     return radians * 180.0 / 3.14159265358979323846;
 }
 
-std::vector<std::string> render_stats_lines(const FrameTimings& timings, const GpuStats& gpu) {
+std::vector<std::string> render_stats_lines(const FrameTimings& timings, const GpuStats& gpu, bool averaged) {
     std::vector<std::string> lines{
-        "render / hardware",
-        "fps " + one_decimal(timings.fps) + "  frame " + format_ms(timings.frame_ms),
+        averaged ? "render / hardware 4 hz avg" : "render / hardware raw",
+        "render " + one_decimal(timings.fps) + " fps  video " + one_decimal(timings.video_fps) + " fps",
+        "frame " + format_ms(timings.frame_ms),
         "path " + timings.video_path,
         "decode " + format_ms(timings.decode_ms) + "  upload " + format_ms(timings.upload_ms),
         "demux " + format_ms(timings.demux_ms) + "  send " + format_ms(timings.send_ms),
@@ -2049,6 +2130,18 @@ public:
     }
 };
 
+int display_refresh_hz(GLFWwindow* window) {
+    GLFWmonitor* monitor = glfwGetWindowMonitor(window);
+    if (!monitor) {
+        monitor = glfwGetPrimaryMonitor();
+    }
+    const GLFWvidmode* mode = monitor ? glfwGetVideoMode(monitor) : nullptr;
+    if (mode && mode->refreshRate > 0) {
+        return std::clamp(mode->refreshRate, 30, 240);
+    }
+    return 120;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2084,6 +2177,9 @@ int main(int argc, char** argv) {
         }
         glfwMakeContextCurrent(window);
         glfwSwapInterval(options.benchmark ? 0 : 1);
+        const int render_cap_hz = options.benchmark ? 0 : display_refresh_hz(window);
+        const auto render_cap_interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(render_cap_hz > 0 ? 1.0 / static_cast<double>(render_cap_hz) : 0.0));
 
         const GLuint program = link_program(vertex_shader, fragment_shader);
         GLuint vao = 0;
@@ -2123,6 +2219,7 @@ int main(int argc, char** argv) {
         bool show_orientation = true;
         bool show_playback = true;
         bool show_video_stats = true;
+        bool average_render_stats = true;
         bool space_was_down = false;
         bool r_was_down = false;
         bool f1_was_down = false;
@@ -2130,32 +2227,30 @@ int main(int argc, char** argv) {
         bool f3_was_down = false;
         bool f4_was_down = false;
         bool f5_was_down = false;
+        bool f6_was_down = false;
         GpuStats gpu_stats;
         FrameTimings timings;
+        FrameTimings overlay_timings;
+        FrameTimings raw_overlay_timings;
         BenchmarkStats benchmark;
         auto last = std::chrono::steady_clock::now();
         auto last_gpu_poll = last - std::chrono::seconds(2);
+        auto next_render_time = last;
+        LiveStatsWindow live_stats(last);
         const MediaInfo& media = movie.media_info();
 
         if (options.benchmark) {
             std::cerr << "benchmark: " << options.benchmark_frames << " frames, overlays off, vsync off\n";
         } else {
-            std::cerr << "controls: arrows pan/tilt, A/D roll, Q/E fov, Space pause, R reset, F1-F5 overlays, Esc quit\n";
+            std::cerr << "controls: arrows pan/tilt, A/D roll, Q/E fov, Space pause, R reset, F1-F5 overlays, F6 stats mode, Esc quit\n";
+            std::cerr << "interactive render cap: " << render_cap_hz << " Hz\n";
         }
 
         while (!glfwWindowShouldClose(window)) {
             const auto now = std::chrono::steady_clock::now();
-            const double dt = std::chrono::duration<double>(now - last).count();
+            const double input_dt = std::chrono::duration<double>(now - last).count();
             last = now;
-            timings.frame_ms = dt * 1000.0;
-            timings.fps = dt > 0.0 ? 1.0 / dt : 0.0;
-            timings.decode_ms = 0.0;
-            timings.demux_ms = 0.0;
-            timings.send_ms = 0.0;
-            timings.receive_ms = 0.0;
-            timings.transfer_ms = 0.0;
-            timings.frame_ref_ms = 0.0;
-            timings.upload_ms = 0.0;
+            timings = FrameTimings{};
             timings.video_path = "cpu-yuv-shader " + frame_format_name(lens0.format) + "/" + frame_format_name(lens1.format);
 
             glfwPollEvents();
@@ -2191,31 +2286,32 @@ int main(int argc, char** argv) {
             toggle_key(GLFW_KEY_F3, f3_was_down, show_orientation);
             toggle_key(GLFW_KEY_F4, f4_was_down, show_playback);
             toggle_key(GLFW_KEY_F5, f5_was_down, show_video_stats);
+            toggle_key(GLFW_KEY_F6, f6_was_down, average_render_stats);
 
             const double pan_speed = 1.25;
             if (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) {
-                yaw -= pan_speed * dt;
+                yaw -= pan_speed * input_dt;
             }
             if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) {
-                yaw += pan_speed * dt;
+                yaw += pan_speed * input_dt;
             }
             if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) {
-                pitch += pan_speed * dt;
+                pitch += pan_speed * input_dt;
             }
             if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) {
-                pitch -= pan_speed * dt;
+                pitch -= pan_speed * input_dt;
             }
             if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) {
-                roll -= pan_speed * dt;
+                roll -= pan_speed * input_dt;
             }
             if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) {
-                roll += pan_speed * dt;
+                roll += pan_speed * input_dt;
             }
             if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS) {
-                fov_y = std::clamp(fov_y - 50.0 * dt, 35.0, 130.0);
+                fov_y = std::clamp(fov_y - 50.0 * input_dt, 35.0, 130.0);
             }
             if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS) {
-                fov_y = std::clamp(fov_y + 50.0 * dt, 35.0, 130.0);
+                fov_y = std::clamp(fov_y + 50.0 * input_dt, 35.0, 130.0);
             }
             pitch = std::clamp(pitch, -1.55, 1.55);
 
@@ -2280,7 +2376,8 @@ int main(int argc, char** argv) {
             glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
             if (show_all_overlays) {
                 if (show_render_stats) {
-                    draw_text_block_corner(text, overlay, render_stats_lines(timings, gpu_stats), 0, width, height);
+                    const FrameTimings& stats_timings = average_render_stats ? overlay_timings : raw_overlay_timings;
+                    draw_text_block_corner(text, overlay, render_stats_lines(stats_timings, gpu_stats, average_render_stats), 0, width, height);
                 }
                 if (show_orientation) {
                     orientation.draw(overlay, text, width, height, yaw, pitch, roll, fov_y);
@@ -2303,6 +2400,14 @@ int main(int argc, char** argv) {
             timings.swap_ms = std::chrono::duration<double, std::milli>(swap_done - swap_start).count();
             timings.frame_ms = std::chrono::duration<double, std::milli>(swap_done - now).count();
             timings.fps = timings.frame_ms > 0.0 ? 1000.0 / timings.frame_ms : 0.0;
+            timings.video_fps = presented_new_frame && timings.frame_ms > 0.0 ? timings.fps : 0.0;
+            raw_overlay_timings = timings;
+            if (!options.benchmark) {
+                live_stats.add(timings, presented_new_frame);
+                if (live_stats.ready(swap_done)) {
+                    overlay_timings = live_stats.publish(swap_done, timings.video_path);
+                }
+            }
 
             if (options.benchmark && presented_new_frame) {
                 benchmark.add(timings);
@@ -2311,6 +2416,16 @@ int main(int argc, char** argv) {
                 }
             } else if (options.benchmark && eof) {
                 glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
+
+            if (!options.benchmark && !glfwWindowShouldClose(window)) {
+                next_render_time += render_cap_interval;
+                const auto after_stats = std::chrono::steady_clock::now();
+                if (after_stats < next_render_time) {
+                    std::this_thread::sleep_until(next_render_time);
+                } else {
+                    next_render_time = after_stats;
+                }
             }
         }
 
