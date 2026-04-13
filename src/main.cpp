@@ -13,7 +13,6 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/pixdesc.h>
-#include <libswscale/swscale.h>
 }
 
 #include <algorithm>
@@ -85,6 +84,76 @@ struct Mat4 {
     }
 };
 
+enum class FrameFormat {
+    Unknown,
+    P010,
+    Nv12,
+    Yuv420p10,
+    Yuv420p8
+};
+
+FrameFormat frame_format_from_av(AVPixelFormat format) {
+    switch (format) {
+        case AV_PIX_FMT_P010LE:
+            return FrameFormat::P010;
+        case AV_PIX_FMT_NV12:
+            return FrameFormat::Nv12;
+        case AV_PIX_FMT_YUV420P10LE:
+            return FrameFormat::Yuv420p10;
+        case AV_PIX_FMT_YUV420P:
+            return FrameFormat::Yuv420p8;
+        default:
+            return FrameFormat::Unknown;
+    }
+}
+
+std::string frame_format_name(FrameFormat format) {
+    switch (format) {
+        case FrameFormat::P010:
+            return "p010";
+        case FrameFormat::Nv12:
+            return "nv12";
+        case FrameFormat::Yuv420p10:
+            return "yuv420p10";
+        case FrameFormat::Yuv420p8:
+            return "yuv420p";
+        default:
+            return "unknown";
+    }
+}
+
+bool is_interleaved_chroma(FrameFormat format) {
+    return format == FrameFormat::P010 || format == FrameFormat::Nv12;
+}
+
+int frame_bit_depth(FrameFormat format) {
+    return format == FrameFormat::P010 || format == FrameFormat::Yuv420p10 ? 10 : 8;
+}
+
+int frame_plane_count(FrameFormat format) {
+    if (format == FrameFormat::P010 || format == FrameFormat::Nv12) {
+        return 2;
+    }
+    if (format == FrameFormat::Yuv420p10 || format == FrameFormat::Yuv420p8) {
+        return 3;
+    }
+    return 0;
+}
+
+float frame_sample_scale(FrameFormat format) {
+    return format == FrameFormat::Yuv420p10 ? 64.0f : 1.0f;
+}
+
+struct AvFrameDeleter {
+    void operator()(AVFrame* frame) const {
+        if (frame) {
+            av_frame_free(&frame);
+        }
+    }
+};
+
+using UniqueAvFrame = std::unique_ptr<AVFrame, AvFrameDeleter>;
+
 Mat4 multiply(const Mat4& a, const Mat4& b) {
     Mat4 out;
     for (int row = 0; row < 4; ++row) {
@@ -136,7 +205,66 @@ struct FrameImage {
     int width = 0;
     int height = 0;
     double pts_seconds = 0.0;
-    std::vector<std::uint8_t> rgba;
+    FrameFormat format = FrameFormat::Unknown;
+    AVFrame* frame = nullptr;
+
+    FrameImage() = default;
+    FrameImage(const FrameImage&) = delete;
+    FrameImage& operator=(const FrameImage&) = delete;
+
+    FrameImage(FrameImage&& other) noexcept {
+        *this = std::move(other);
+    }
+
+    FrameImage& operator=(FrameImage&& other) noexcept {
+        if (this != &other) {
+            reset();
+            width = other.width;
+            height = other.height;
+            pts_seconds = other.pts_seconds;
+            format = other.format;
+            frame = other.frame;
+            other.width = 0;
+            other.height = 0;
+            other.pts_seconds = 0.0;
+            other.format = FrameFormat::Unknown;
+            other.frame = nullptr;
+        }
+        return *this;
+    }
+
+    ~FrameImage() {
+        reset();
+    }
+
+    void reset() {
+        if (frame) {
+            av_frame_free(&frame);
+        }
+        width = 0;
+        height = 0;
+        pts_seconds = 0.0;
+        format = FrameFormat::Unknown;
+    }
+
+    void take(AVFrame* owned_frame, double pts) {
+        if (!owned_frame) {
+            throw std::runtime_error("decoded frame is null");
+        }
+        const auto detected = frame_format_from_av(static_cast<AVPixelFormat>(owned_frame->format));
+        if (detected == FrameFormat::Unknown) {
+            const char* name = av_get_pix_fmt_name(static_cast<AVPixelFormat>(owned_frame->format));
+            av_frame_free(&owned_frame);
+            throw std::runtime_error(std::string("Unsupported decoded pixel format: ") + (name ? name : "unknown"));
+        }
+
+        reset();
+        frame = owned_frame;
+        width = frame->width;
+        height = frame->height;
+        pts_seconds = pts;
+        format = detected;
+    }
 };
 
 struct VideoStreamInfo {
@@ -161,10 +289,24 @@ struct MediaInfo {
 struct FrameTimings {
     double frame_ms = 0.0;
     double decode_ms = 0.0;
+    double demux_ms = 0.0;
+    double send_ms = 0.0;
+    double receive_ms = 0.0;
+    double transfer_ms = 0.0;
+    double frame_ref_ms = 0.0;
     double upload_ms = 0.0;
     double draw_ms = 0.0;
     double swap_ms = 0.0;
     double fps = 0.0;
+    std::string video_path = "cpu-yuv-shader";
+};
+
+struct DecodeTimings {
+    double demux_ms = 0.0;
+    double send_ms = 0.0;
+    double receive_ms = 0.0;
+    double transfer_ms = 0.0;
+    double frame_ref_ms = 0.0;
 };
 
 struct GpuStats {
@@ -263,17 +405,11 @@ public:
     StreamDecoder& operator=(const StreamDecoder&) = delete;
 
     ~StreamDecoder() {
-        if (sws_) {
-            sws_freeContext(sws_);
-        }
         if (ctx_) {
             avcodec_free_context(&ctx_);
         }
         if (frame_) {
             av_frame_free(&frame_);
-        }
-        if (software_frame_) {
-            av_frame_free(&software_frame_);
         }
     }
 
@@ -316,8 +452,7 @@ public:
         info_.nvdec = using_nvdec_;
 
         frame_ = av_frame_alloc();
-        software_frame_ = av_frame_alloc();
-        if (!frame_ || !software_frame_) {
+        if (!frame_) {
             throw std::runtime_error("Could not allocate AVFrame");
         }
 
@@ -341,8 +476,11 @@ public:
         return info_;
     }
 
-    void send_packet(const AVPacket* packet) {
+    void send_packet(const AVPacket* packet, DecodeTimings& timings) {
+        const auto start = std::chrono::steady_clock::now();
         int err = avcodec_send_packet(ctx_, packet);
+        const auto done = std::chrono::steady_clock::now();
+        timings.send_ms += std::chrono::duration<double, std::milli>(done - start).count();
         if (err == AVERROR(EAGAIN)) {
             return;
         }
@@ -356,23 +494,39 @@ public:
         }
     }
 
-    bool receive(FrameImage& out) {
+    bool receive(FrameImage& out, DecodeTimings& timings) {
+        const auto receive_start = std::chrono::steady_clock::now();
         int err = avcodec_receive_frame(ctx_, frame_);
+        const auto receive_done = std::chrono::steady_clock::now();
+        timings.receive_ms += std::chrono::duration<double, std::milli>(receive_done - receive_start).count();
         if (err == AVERROR(EAGAIN) || err == AVERROR_EOF) {
             return false;
         }
         check_av(err, "avcodec_receive_frame");
 
-        AVFrame* src = frame_;
-        if (is_hardware_frame(static_cast<AVPixelFormat>(frame_->format))) {
-            av_frame_unref(software_frame_);
-            check_av(av_hwframe_transfer_data(software_frame_, frame_, 0), "av_hwframe_transfer_data");
-            src = software_frame_;
+        const int64_t pts = frame_->best_effort_timestamp;
+        UniqueAvFrame owned(av_frame_alloc());
+        if (!owned) {
+            throw std::runtime_error("Could not allocate output AVFrame");
         }
 
-        convert_to_rgba(src, out);
-        const int64_t pts = src->best_effort_timestamp;
-        out.pts_seconds = pts == AV_NOPTS_VALUE ? 0.0 : pts * av_q2d(stream_->time_base);
+        if (is_hardware_frame(static_cast<AVPixelFormat>(frame_->format))) {
+            const auto transfer_start = std::chrono::steady_clock::now();
+            check_av(av_hwframe_transfer_data(owned.get(), frame_, 0), "av_hwframe_transfer_data");
+            const auto transfer_done = std::chrono::steady_clock::now();
+            timings.transfer_ms += std::chrono::duration<double, std::milli>(transfer_done - transfer_start).count();
+            const auto ref_start = std::chrono::steady_clock::now();
+            check_av(av_frame_copy_props(owned.get(), frame_), "av_frame_copy_props");
+            const auto ref_done = std::chrono::steady_clock::now();
+            timings.frame_ref_ms += std::chrono::duration<double, std::milli>(ref_done - ref_start).count();
+        } else {
+            const auto ref_start = std::chrono::steady_clock::now();
+            check_av(av_frame_ref(owned.get(), frame_), "av_frame_ref");
+            const auto ref_done = std::chrono::steady_clock::now();
+            timings.frame_ref_ms += std::chrono::duration<double, std::milli>(ref_done - ref_start).count();
+        }
+
+        out.take(owned.release(), pts == AV_NOPTS_VALUE ? 0.0 : pts * av_q2d(stream_->time_base));
         av_frame_unref(frame_);
         return true;
     }
@@ -383,44 +537,10 @@ private:
         return desc && (desc->flags & AV_PIX_FMT_FLAG_HWACCEL);
     }
 
-    void convert_to_rgba(AVFrame* src, FrameImage& out) {
-        const auto src_fmt = static_cast<AVPixelFormat>(src->format);
-        const int width = src->width;
-        const int height = src->height;
-
-        sws_ = sws_getCachedContext(
-            sws_,
-            width,
-            height,
-            src_fmt,
-            width,
-            height,
-            AV_PIX_FMT_RGBA,
-            SWS_BILINEAR,
-            nullptr,
-            nullptr,
-            nullptr);
-        if (!sws_) {
-            throw std::runtime_error("Could not create swscale context");
-        }
-
-        out.width = width;
-        out.height = height;
-        out.rgba.resize(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
-        std::array<std::uint8_t*, 4> dst{out.rgba.data(), nullptr, nullptr, nullptr};
-        std::array<int, 4> dst_linesize{width * 4, 0, 0, 0};
-        const int scaled = sws_scale(sws_, src->data, src->linesize, 0, height, dst.data(), dst_linesize.data());
-        if (scaled != height) {
-            throw std::runtime_error("swscale did not convert a complete frame");
-        }
-    }
-
     AVFormatContext* fmt_ = nullptr;
     AVStream* stream_ = nullptr;
     AVCodecContext* ctx_ = nullptr;
     AVFrame* frame_ = nullptr;
-    AVFrame* software_frame_ = nullptr;
-    SwsContext* sws_ = nullptr;
     int stream_index_ = -1;
     bool using_nvdec_ = false;
     bool flushed_ = false;
@@ -472,14 +592,14 @@ public:
         }
     }
 
-    bool next_pair(FrameImage& lens0, FrameImage& lens1) {
+    bool next_pair(FrameImage& lens0, FrameImage& lens1, DecodeTimings& timings) {
         bool have0 = false;
         bool have1 = false;
 
         while (!have0 || !have1) {
             FrameImage frame;
             int lens = -1;
-            if (!read_decoded_frame(frame, lens)) {
+            if (!read_decoded_frame(frame, lens, timings)) {
                 return have0 && have1;
             }
             if (lens == 0) {
@@ -498,10 +618,10 @@ public:
     }
 
 private:
-    bool read_decoded_frame(FrameImage& out, int& lens) {
+    bool read_decoded_frame(FrameImage& out, int& lens, DecodeTimings& timings) {
         for (;;) {
             for (int i = 0; i < 2; ++i) {
-                if (decoders_[i].receive(out)) {
+                if (decoders_[i].receive(out, timings)) {
                     lens = i;
                     return true;
                 }
@@ -518,7 +638,10 @@ private:
                 }
             }
 
+            const auto demux_start = std::chrono::steady_clock::now();
             int err = av_read_frame(fmt_, packet_);
+            const auto demux_done = std::chrono::steady_clock::now();
+            timings.demux_ms += std::chrono::duration<double, std::milli>(demux_done - demux_start).count();
             if (err == AVERROR_EOF) {
                 eof_ = true;
                 decoders_[0].flush();
@@ -529,7 +652,7 @@ private:
 
             for (int i = 0; i < 2; ++i) {
                 if (packet_->stream_index == decoders_[i].stream_index()) {
-                    decoders_[i].send_packet(packet_);
+                    decoders_[i].send_packet(packet_, timings);
                     break;
                 }
             }
@@ -595,19 +718,138 @@ GLuint make_texture() {
     return tex;
 }
 
-void upload_texture(GLuint tex, const FrameImage& frame) {
-    glBindTexture(GL_TEXTURE_2D, tex);
+struct PlaneTexture {
+    GLuint id = 0;
+    int width = 0;
+    int height = 0;
+    GLenum internal_format = 0;
+    GLenum pixel_format = 0;
+    GLenum pixel_type = 0;
+};
+
+struct GpuFrameTextures {
+    std::array<PlaneTexture, 3> planes;
+};
+
+struct FramePlaneInfo {
+    int width = 0;
+    int height = 0;
+    int channels = 1;
+    int bytes_per_sample = 1;
+    const void* data = nullptr;
+    int linesize = 0;
+    GLenum internal_format = GL_R8;
+    GLenum pixel_format = GL_RED;
+    GLenum pixel_type = GL_UNSIGNED_BYTE;
+};
+
+FramePlaneInfo frame_plane_info(const FrameImage& frame, int plane) {
+    if (!frame.frame || plane < 0 || plane >= frame_plane_count(frame.format)) {
+        throw std::runtime_error("invalid video plane");
+    }
+
+    const bool high_bit_depth = frame_bit_depth(frame.format) > 8;
+    FramePlaneInfo info;
+    info.bytes_per_sample = high_bit_depth ? 2 : 1;
+    info.pixel_type = high_bit_depth ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+
+    if (frame.format == FrameFormat::P010 || frame.format == FrameFormat::Nv12) {
+        info.width = plane == 0 ? frame.width : (frame.width + 1) / 2;
+        info.height = plane == 0 ? frame.height : (frame.height + 1) / 2;
+        info.channels = plane == 0 ? 1 : 2;
+    } else {
+        info.width = plane == 0 ? frame.width : (frame.width + 1) / 2;
+        info.height = plane == 0 ? frame.height : (frame.height + 1) / 2;
+        info.channels = 1;
+    }
+
+    info.internal_format = info.channels == 2
+        ? (high_bit_depth ? GL_RG16 : GL_RG8)
+        : (high_bit_depth ? GL_R16 : GL_R8);
+    info.pixel_format = info.channels == 2 ? GL_RG : GL_RED;
+    info.data = frame.frame->data[plane];
+    info.linesize = frame.frame->linesize[plane];
+    if (!info.data || info.linesize <= 0) {
+        throw std::runtime_error("unsupported negative or empty video plane linesize");
+    }
+    return info;
+}
+
+void init_video_textures(GpuFrameTextures& textures) {
+    for (auto& plane : textures.planes) {
+        plane.id = make_texture();
+    }
+}
+
+void destroy_video_textures(GpuFrameTextures& textures) {
+    for (auto& plane : textures.planes) {
+        if (plane.id) {
+            glDeleteTextures(1, &plane.id);
+            plane.id = 0;
+        }
+    }
+}
+
+void upload_video_frame(GpuFrameTextures& textures, const FrameImage& frame) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(
-        GL_TEXTURE_2D,
-        0,
-        GL_RGBA8,
-        frame.width,
-        frame.height,
-        0,
-        GL_RGBA,
-        GL_UNSIGNED_BYTE,
-        frame.rgba.data());
+    for (int i = 0; i < frame_plane_count(frame.format); ++i) {
+        const FramePlaneInfo info = frame_plane_info(frame, i);
+        PlaneTexture& plane = textures.planes[static_cast<std::size_t>(i)];
+        if (!plane.id) {
+            plane.id = make_texture();
+        }
+
+        glBindTexture(GL_TEXTURE_2D, plane.id);
+        if (plane.width != info.width ||
+            plane.height != info.height ||
+            plane.internal_format != info.internal_format ||
+            plane.pixel_format != info.pixel_format ||
+            plane.pixel_type != info.pixel_type) {
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                static_cast<GLint>(info.internal_format),
+                info.width,
+                info.height,
+                0,
+                info.pixel_format,
+                info.pixel_type,
+                nullptr);
+            plane.width = info.width;
+            plane.height = info.height;
+            plane.internal_format = info.internal_format;
+            plane.pixel_format = info.pixel_format;
+            plane.pixel_type = info.pixel_type;
+        }
+
+        const int row_unit_bytes = info.channels * info.bytes_per_sample;
+        if (info.linesize % row_unit_bytes != 0) {
+            throw std::runtime_error("video plane linesize is not aligned to the pixel format");
+        }
+        const int row_length = info.linesize / row_unit_bytes;
+        if (row_length < info.width) {
+            throw std::runtime_error("video plane linesize is smaller than visible width");
+        }
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, row_length);
+        glTexSubImage2D(
+            GL_TEXTURE_2D,
+            0,
+            0,
+            0,
+            info.width,
+            info.height,
+            info.pixel_format,
+            info.pixel_type,
+            info.data);
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+}
+
+void bind_video_textures(const GpuFrameTextures& textures, int first_unit) {
+    for (std::size_t i = 0; i < textures.planes.size(); ++i) {
+        glActiveTexture(static_cast<GLenum>(GL_TEXTURE0 + first_unit + static_cast<int>(i)));
+        glBindTexture(GL_TEXTURE_2D, textures.planes[i].id);
+    }
 }
 
 void check_gl(const char* where) {
@@ -1048,7 +1290,11 @@ std::vector<std::string> render_stats_lines(const FrameTimings& timings, const G
     std::vector<std::string> lines{
         "render / hardware",
         "fps " + one_decimal(timings.fps) + "  frame " + format_ms(timings.frame_ms),
+        "path " + timings.video_path,
         "decode " + format_ms(timings.decode_ms) + "  upload " + format_ms(timings.upload_ms),
+        "demux " + format_ms(timings.demux_ms) + "  send " + format_ms(timings.send_ms),
+        "recv " + format_ms(timings.receive_ms) + "  xfer " + format_ms(timings.transfer_ms),
+        "ref " + format_ms(timings.frame_ref_ms),
         "draw " + format_ms(timings.draw_ms) + "  swap " + format_ms(timings.swap_ms),
     };
     if (gpu.available) {
@@ -1409,8 +1655,18 @@ const char* fragment_shader = R"GLSL(
 in vec2 screen_uv;
 out vec4 color;
 
-uniform sampler2D lens0;
-uniform sampler2D lens1;
+uniform sampler2D lens0_y;
+uniform sampler2D lens0_uv;
+uniform sampler2D lens0_u;
+uniform sampler2D lens0_v;
+uniform sampler2D lens1_y;
+uniform sampler2D lens1_uv;
+uniform sampler2D lens1_u;
+uniform sampler2D lens1_v;
+uniform int lens0_layout;
+uniform int lens1_layout;
+uniform float lens0_value_scale;
+uniform float lens1_value_scale;
 uniform float yaw;
 uniform float pitch;
 uniform float roll;
@@ -1456,6 +1712,47 @@ vec2 fisheye_uv(vec3 dir, int lens) {
     return uv;
 }
 
+vec3 bt709_limited_to_rgb(float y_code, float cb_code, float cr_code) {
+    float y = max((y_code - 0.0625) * 1.16438356, 0.0);
+    float cb = cb_code - 0.5;
+    float cr = cr_code - 0.5;
+    vec3 rgb;
+    rgb.r = y + 1.79274107 * cr;
+    rgb.g = y - 0.21324861 * cb - 0.53290933 * cr;
+    rgb.b = y + 2.11240179 * cb;
+    return clamp(rgb, 0.0, 1.0);
+}
+
+vec4 sample_lens0(vec2 uv) {
+    float y = clamp(texture(lens0_y, uv).r * lens0_value_scale, 0.0, 1.0);
+    float cb = 0.5;
+    float cr = 0.5;
+    if (lens0_layout == 1) {
+        vec2 chroma = clamp(texture(lens0_uv, uv).rg * lens0_value_scale, 0.0, 1.0);
+        cb = chroma.r;
+        cr = chroma.g;
+    } else {
+        cb = clamp(texture(lens0_u, uv).r * lens0_value_scale, 0.0, 1.0);
+        cr = clamp(texture(lens0_v, uv).r * lens0_value_scale, 0.0, 1.0);
+    }
+    return vec4(bt709_limited_to_rgb(y, cb, cr), 1.0);
+}
+
+vec4 sample_lens1(vec2 uv) {
+    float y = clamp(texture(lens1_y, uv).r * lens1_value_scale, 0.0, 1.0);
+    float cb = 0.5;
+    float cr = 0.5;
+    if (lens1_layout == 1) {
+        vec2 chroma = clamp(texture(lens1_uv, uv).rg * lens1_value_scale, 0.0, 1.0);
+        cb = chroma.r;
+        cr = chroma.g;
+    } else {
+        cb = clamp(texture(lens1_u, uv).r * lens1_value_scale, 0.0, 1.0);
+        cr = clamp(texture(lens1_v, uv).r * lens1_value_scale, 0.0, 1.0);
+    }
+    return vec4(bt709_limited_to_rgb(y, cb, cr), 1.0);
+}
+
 void main() {
     vec2 ndc = screen_uv * 2.0 - 1.0;
     float t = tan(radians(fov_y) * 0.5);
@@ -1465,10 +1762,10 @@ void main() {
     float front_weight = dot(dir, vec3(0.0, 0.0, 1.0));
     if (front_weight >= 0.0) {
         vec2 uv = fisheye_uv(dir, 0);
-        color = texture(lens0, uv);
+        color = sample_lens0(uv);
     } else {
         vec2 uv = fisheye_uv(dir, 1);
-        color = texture(lens1, uv);
+        color = sample_lens1(uv);
     }
 }
 )GLSL";
@@ -1515,7 +1812,8 @@ int main(int argc, char** argv) {
         OsmoMovie movie(path);
         FrameImage lens0;
         FrameImage lens1;
-        if (!movie.next_pair(lens0, lens1)) {
+        DecodeTimings initial_decode;
+        if (!movie.next_pair(lens0, lens1, initial_decode)) {
             throw std::runtime_error("Could not decode initial lens frames");
         }
 
@@ -1538,18 +1836,26 @@ int main(int argc, char** argv) {
         glBindVertexArray(vao);
         check_gl("initial VAO setup");
 
-        const GLuint tex0 = make_texture();
-        const GLuint tex1 = make_texture();
-        upload_texture(tex0, lens0);
-        upload_texture(tex1, lens1);
+        GpuFrameTextures tex0;
+        GpuFrameTextures tex1;
+        init_video_textures(tex0);
+        init_video_textures(tex1);
+        upload_video_frame(tex0, lens0);
+        upload_video_frame(tex1, lens1);
         check_gl("initial texture upload");
         OverlayRenderer overlay;
         OrientationRenderer orientation;
         TextRenderer text(16);
 
         glUseProgram(program);
-        glUniform1i(glGetUniformLocation(program, "lens0"), 0);
-        glUniform1i(glGetUniformLocation(program, "lens1"), 1);
+        glUniform1i(glGetUniformLocation(program, "lens0_y"), 0);
+        glUniform1i(glGetUniformLocation(program, "lens0_uv"), 1);
+        glUniform1i(glGetUniformLocation(program, "lens0_u"), 1);
+        glUniform1i(glGetUniformLocation(program, "lens0_v"), 2);
+        glUniform1i(glGetUniformLocation(program, "lens1_y"), 3);
+        glUniform1i(glGetUniformLocation(program, "lens1_uv"), 4);
+        glUniform1i(glGetUniformLocation(program, "lens1_u"), 4);
+        glUniform1i(glGetUniformLocation(program, "lens1_v"), 5);
 
         double yaw = 0.0;
         double pitch = 0.0;
@@ -1584,7 +1890,13 @@ int main(int argc, char** argv) {
             timings.frame_ms = dt * 1000.0;
             timings.fps = dt > 0.0 ? 1.0 / dt : 0.0;
             timings.decode_ms = 0.0;
+            timings.demux_ms = 0.0;
+            timings.send_ms = 0.0;
+            timings.receive_ms = 0.0;
+            timings.transfer_ms = 0.0;
+            timings.frame_ref_ms = 0.0;
             timings.upload_ms = 0.0;
+            timings.video_path = "cpu-yuv-shader " + frame_format_name(lens0.format) + "/" + frame_format_name(lens1.format);
 
             glfwPollEvents();
             if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
@@ -1650,16 +1962,22 @@ int main(int argc, char** argv) {
             if (!paused) {
                 FrameImage next0;
                 FrameImage next1;
+                DecodeTimings decode_timings;
                 const auto decode_start = std::chrono::steady_clock::now();
-                if (movie.next_pair(next0, next1)) {
+                if (movie.next_pair(next0, next1, decode_timings)) {
                     const auto decode_done = std::chrono::steady_clock::now();
                     lens0 = std::move(next0);
                     lens1 = std::move(next1);
                     const auto upload_start = std::chrono::steady_clock::now();
-                    upload_texture(tex0, lens0);
-                    upload_texture(tex1, lens1);
+                    upload_video_frame(tex0, lens0);
+                    upload_video_frame(tex1, lens1);
                     const auto upload_done = std::chrono::steady_clock::now();
                     timings.decode_ms = std::chrono::duration<double, std::milli>(decode_done - decode_start).count();
+                    timings.demux_ms = decode_timings.demux_ms;
+                    timings.send_ms = decode_timings.send_ms;
+                    timings.receive_ms = decode_timings.receive_ms;
+                    timings.transfer_ms = decode_timings.transfer_ms;
+                    timings.frame_ref_ms = decode_timings.frame_ref_ms;
                     timings.upload_ms = std::chrono::duration<double, std::milli>(upload_done - upload_start).count();
                 } else {
                     eof = true;
@@ -1682,10 +2000,12 @@ int main(int argc, char** argv) {
             glClear(GL_COLOR_BUFFER_BIT);
 
             glUseProgram(program);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, tex0);
-            glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, tex1);
+            bind_video_textures(tex0, 0);
+            bind_video_textures(tex1, 3);
+            glUniform1i(glGetUniformLocation(program, "lens0_layout"), is_interleaved_chroma(lens0.format) ? 1 : 2);
+            glUniform1i(glGetUniformLocation(program, "lens1_layout"), is_interleaved_chroma(lens1.format) ? 1 : 2);
+            glUniform1f(glGetUniformLocation(program, "lens0_value_scale"), frame_sample_scale(lens0.format));
+            glUniform1f(glGetUniformLocation(program, "lens1_value_scale"), frame_sample_scale(lens1.format));
             glUniform1f(glGetUniformLocation(program, "yaw"), static_cast<float>(yaw));
             glUniform1f(glGetUniformLocation(program, "pitch"), static_cast<float>(pitch));
             glUniform1f(glGetUniformLocation(program, "roll"), static_cast<float>(roll));
@@ -1726,8 +2046,8 @@ int main(int argc, char** argv) {
         orientation.destroy();
         overlay.destroy();
         glDeleteVertexArrays(1, &vao);
-        glDeleteTextures(1, &tex0);
-        glDeleteTextures(1, &tex1);
+        destroy_video_textures(tex0);
+        destroy_video_textures(tex1);
         glDeleteProgram(program);
         glfwDestroyWindow(window);
         return 0;
