@@ -6,6 +6,7 @@ Minimal native Osmo 360 dual-fisheye video viewer.
 cmake -S . -B build -G Ninja
 cmake --build build
 ./build/osmo360-player /home/brane/Work/projects/360/vienna_041026/videos/CAM_20260410181645_0011_D.OSV
+./build/osmo360-player --benchmark=300 /path/to/video.OSV
 ```
 
 Controls:
@@ -34,6 +35,6 @@ Overlay corners:
 
 ## Local benchmark
 
-On a Ryzen 9 5900HS laptop with GeForce RTX 3060 Mobile / Max-Q 6GB, the sample Osmo 360 `.OSV` plays at about 38 FPS using `hevc_cuvid` and the `cpu-yuv-shader p010/p010` path. Overlay snapshot: 26.3 ms/frame, 19.4 ms decode, 5.6 ms upload.
+On a Ryzen 9 5900HS laptop with GeForce RTX 3060 Mobile / Max-Q 6GB, `--benchmark=60` reports about 50 FPS using `hevc_cuvid` and the `cpu-yuv-shader p010/p010` path. Snapshot: 19.9 ms/frame, 22.9 ms async decode, 13.4 ms upload.
 
 Source video: Osmo 360 dual-fisheye `.OSV`, 2x HEVC Main 10 streams at 3840x3840, 29.97 FPS, about 84.7 Mbps per stream, P010/yuv420p10-derived playback path, 13:10 duration.

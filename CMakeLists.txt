@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(PkgConfig REQUIRED)
 find_package(OpenGL REQUIRED)
+find_package(Threads REQUIRED)
 
 pkg_check_modules(GLFW REQUIRED IMPORTED_TARGET glfw3)
 pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
@@ -29,6 +30,7 @@ target_compile_options(osmo360-player PRIVATE
 
 target_link_libraries(osmo360-player PRIVATE
     OpenGL::GL
+    Threads::Threads
     PkgConfig::GLFW
     PkgConfig::EPOXY
     PkgConfig::AVFORMAT

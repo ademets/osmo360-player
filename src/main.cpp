@@ -21,18 +21,23 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -73,6 +78,22 @@ Vec3 cross(Vec3 a, Vec3 b) {
 Vec3 normalize(Vec3 v) {
     const float len = std::sqrt(std::max(dot(v, v), 0.000001f));
     return {v.x / len, v.y / len, v.z / len};
+}
+
+Vec3 rotate_shader_x(Vec3 v, double radians) {
+    const float c = static_cast<float>(std::cos(radians));
+    const float s = static_cast<float>(std::sin(radians));
+    return {v.x, c * v.y + s * v.z, -s * v.y + c * v.z};
+}
+
+Vec3 rotate_shader_y(Vec3 v, double radians) {
+    const float c = static_cast<float>(std::cos(radians));
+    const float s = static_cast<float>(std::sin(radians));
+    return {c * v.x - s * v.z, v.y, s * v.x + c * v.z};
+}
+
+Vec3 rotate_shader_view(Vec3 v, double yaw, double pitch) {
+    return rotate_shader_y(rotate_shader_x(v, pitch), yaw);
 }
 
 struct Mat4 {
@@ -312,6 +333,67 @@ struct DecodeTimings {
     double frame_ref_ms = 0.0;
 };
 
+struct FramePair {
+    FrameImage lens0;
+    FrameImage lens1;
+    DecodeTimings decode_timings;
+    double decode_ms = 0.0;
+};
+
+struct AppOptions {
+    std::string path;
+    bool benchmark = false;
+    int benchmark_frames = 300;
+};
+
+struct BenchmarkStats {
+    int frames = 0;
+    double wall_ms = 0.0;
+    double decode_ms = 0.0;
+    double demux_ms = 0.0;
+    double send_ms = 0.0;
+    double receive_ms = 0.0;
+    double transfer_ms = 0.0;
+    double frame_ref_ms = 0.0;
+    double upload_ms = 0.0;
+    double draw_ms = 0.0;
+    double swap_ms = 0.0;
+
+    void add(const FrameTimings& timings) {
+        ++frames;
+        wall_ms += timings.frame_ms;
+        decode_ms += timings.decode_ms;
+        demux_ms += timings.demux_ms;
+        send_ms += timings.send_ms;
+        receive_ms += timings.receive_ms;
+        transfer_ms += timings.transfer_ms;
+        frame_ref_ms += timings.frame_ref_ms;
+        upload_ms += timings.upload_ms;
+        draw_ms += timings.draw_ms;
+        swap_ms += timings.swap_ms;
+    }
+
+    double average(double value) const {
+        return frames > 0 ? value / static_cast<double>(frames) : 0.0;
+    }
+};
+
+struct ViewBasis {
+    Vec3 forward;
+    Vec3 right;
+    Vec3 up;
+};
+
+ViewBasis make_view_basis(double yaw, double pitch, double fov_y, double aspect) {
+    const float t = static_cast<float>(std::tan(fov_y * 3.14159265358979323846 / 360.0));
+    const float aspect_scale = static_cast<float>(aspect) * t;
+    return {
+        rotate_shader_view({0.0f, 0.0f, 1.0f}, yaw, pitch),
+        rotate_shader_view({aspect_scale, 0.0f, 0.0f}, yaw, pitch),
+        rotate_shader_view({0.0f, -t, 0.0f}, yaw, pitch)
+    };
+}
+
 struct GpuStats {
     bool available = false;
     std::string error;
@@ -399,6 +481,59 @@ std::string format_ms(double ms) {
     std::ostringstream out;
     out << std::fixed << std::setprecision(2) << ms << " ms";
     return out.str();
+}
+
+int parse_positive_int(const std::string& text, const char* option_name) {
+    try {
+        std::size_t parsed = 0;
+        const int value = std::stoi(text, &parsed);
+        if (parsed != text.size() || value <= 0) {
+            throw std::invalid_argument("invalid");
+        }
+        return value;
+    } catch (...) {
+        throw std::runtime_error(std::string("invalid positive integer for ") + option_name + ": " + text);
+    }
+}
+
+void print_usage() {
+    std::cerr << "usage: osmo360-player [--benchmark[=frames]] /path/to/video.OSV\n";
+}
+
+AppOptions parse_args(int argc, char** argv) {
+    AppOptions options;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            print_usage();
+            std::exit(0);
+        }
+        if (arg == "--benchmark") {
+            options.benchmark = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                options.benchmark_frames = parse_positive_int(argv[++i], "--benchmark");
+            }
+            continue;
+        }
+        constexpr const char* benchmark_prefix = "--benchmark=";
+        if (arg.rfind(benchmark_prefix, 0) == 0) {
+            options.benchmark = true;
+            options.benchmark_frames = parse_positive_int(arg.substr(std::string(benchmark_prefix).size()), "--benchmark");
+            continue;
+        }
+        if (!arg.empty() && arg[0] == '-') {
+            throw std::runtime_error("unknown option: " + arg);
+        }
+        if (!options.path.empty()) {
+            throw std::runtime_error("multiple input paths provided");
+        }
+        options.path = arg;
+    }
+    if (options.path.empty()) {
+        print_usage();
+        throw std::runtime_error("missing input path");
+    }
+    return options;
 }
 
 class StreamDecoder {
@@ -669,6 +804,117 @@ private:
     int audio_stream_ = -1;
     bool eof_ = false;
     MediaInfo media_info_;
+};
+
+class AsyncFrameDecoder {
+public:
+    explicit AsyncFrameDecoder(OsmoMovie& movie, std::size_t max_pairs = 4)
+        : movie_(movie), max_pairs_(std::max<std::size_t>(max_pairs, 1)) {
+        worker_ = std::thread([this] { run(); });
+    }
+
+    AsyncFrameDecoder(const AsyncFrameDecoder&) = delete;
+    AsyncFrameDecoder& operator=(const AsyncFrameDecoder&) = delete;
+
+    ~AsyncFrameDecoder() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        data_ready_.notify_all();
+        space_ready_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    bool try_pop(FramePair& out) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (queue_.empty()) {
+            rethrow_if_failed();
+            return false;
+        }
+        out = std::move(queue_.front());
+        queue_.pop_front();
+        space_ready_.notify_one();
+        return true;
+    }
+
+    bool wait_pop(FramePair& out) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        data_ready_.wait(lock, [&] {
+            return stopping_ || finished_ || failure_ || !queue_.empty();
+        });
+        if (!queue_.empty()) {
+            out = std::move(queue_.front());
+            queue_.pop_front();
+            space_ready_.notify_one();
+            return true;
+        }
+        rethrow_if_failed();
+        return false;
+    }
+
+    bool drained() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return finished_ && queue_.empty();
+    }
+
+private:
+    void run() {
+        try {
+            for (;;) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (stopping_) {
+                        return;
+                    }
+                }
+
+                FramePair pair;
+                const auto start = std::chrono::steady_clock::now();
+                if (!movie_.next_pair(pair.lens0, pair.lens1, pair.decode_timings)) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    finished_ = true;
+                    data_ready_.notify_all();
+                    return;
+                }
+                const auto done = std::chrono::steady_clock::now();
+                pair.decode_ms = std::chrono::duration<double, std::milli>(done - start).count();
+
+                std::unique_lock<std::mutex> lock(mutex_);
+                space_ready_.wait(lock, [&] {
+                    return stopping_ || queue_.size() < max_pairs_;
+                });
+                if (stopping_) {
+                    return;
+                }
+                queue_.push_back(std::move(pair));
+                data_ready_.notify_one();
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            failure_ = std::current_exception();
+            data_ready_.notify_all();
+        }
+    }
+
+    void rethrow_if_failed() const {
+        if (failure_) {
+            std::rethrow_exception(failure_);
+        }
+    }
+
+    OsmoMovie& movie_;
+    std::size_t max_pairs_ = 4;
+    mutable std::mutex mutex_;
+    std::condition_variable data_ready_;
+    std::condition_variable space_ready_;
+    std::deque<FramePair> queue_;
+    std::thread worker_;
+    bool stopping_ = false;
+    bool finished_ = false;
+    std::exception_ptr failure_;
 };
 
 GLuint compile_shader(GLenum type, const char* source) {
@@ -1314,6 +1560,28 @@ std::vector<std::string> render_stats_lines(const FrameTimings& timings, const G
     return lines;
 }
 
+void print_benchmark_summary(const BenchmarkStats& stats, const MediaInfo& media, const std::string& path_label) {
+    const double avg_frame = stats.average(stats.wall_ms);
+    const double fps = avg_frame > 0.0 ? 1000.0 / avg_frame : 0.0;
+    std::cout << "benchmark frames " << stats.frames << "\n";
+    std::cout << "path " << path_label << "\n";
+    std::cout << "fps " << two_decimal(fps) << "  frame " << format_ms(avg_frame) << "\n";
+    std::cout << "decode " << format_ms(stats.average(stats.decode_ms))
+              << "  upload " << format_ms(stats.average(stats.upload_ms))
+              << "  draw " << format_ms(stats.average(stats.draw_ms))
+              << "  swap " << format_ms(stats.average(stats.swap_ms)) << "\n";
+    std::cout << "demux " << format_ms(stats.average(stats.demux_ms))
+              << "  send " << format_ms(stats.average(stats.send_ms))
+              << "  recv " << format_ms(stats.average(stats.receive_ms))
+              << "  xfer " << format_ms(stats.average(stats.transfer_ms))
+              << "  ref " << format_ms(stats.average(stats.frame_ref_ms)) << "\n";
+    std::cout << "source " << media.file_name
+              << "  2x " << media.video[0].codec << " " << media.video[0].pixel_format
+              << "  " << media.video[0].width << "x" << media.video[0].height
+              << "  " << two_decimal(media.video[0].fps) << " fps"
+              << "  " << format_mbps(media.video[0].bit_rate) << " per lens\n";
+}
+
 std::vector<std::string> playback_lines(double current_time, double duration, bool paused, bool eof, double source_fps) {
     const double pct = duration > 0.0 ? current_time / duration * 100.0 : 0.0;
     return {
@@ -1670,28 +1938,14 @@ uniform int lens0_layout;
 uniform int lens1_layout;
 uniform float lens0_value_scale;
 uniform float lens1_value_scale;
-uniform float yaw;
-uniform float pitch;
-uniform float roll;
-uniform float fov_y;
-uniform float aspect;
+uniform float roll_cos;
+uniform float roll_sin;
+uniform vec3 view_forward;
+uniform vec3 view_right;
+uniform vec3 view_up;
 
-mat3 rotX(float a) {
-    float c = cos(a);
-    float s = sin(a);
-    return mat3(1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c);
-}
-
-mat3 rotY(float a) {
-    float c = cos(a);
-    float s = sin(a);
-    return mat3(c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c);
-}
-
-mat3 rotZ(float a) {
-    float c = cos(a);
-    float s = sin(a);
-    return mat3(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0);
+vec2 rotate_plane(vec2 p, float c, float s) {
+    return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
 }
 
 vec2 fisheye_uv(vec3 dir, int lens) {
@@ -1705,7 +1959,7 @@ vec2 fisheye_uv(vec3 dir, int lens) {
     float sin_theta = max(sin(theta), 0.00001);
     vec2 plane = vec2(dot(dir, right), dot(dir, up)) / sin_theta;
 
-    plane = (rotZ(lens == 0 ? roll : -roll) * vec3(plane, 0.0)).xy;
+    plane = rotate_plane(plane, roll_cos, lens == 0 ? roll_sin : -roll_sin);
 
     float radius = theta / (0.5 * 3.141592653589793);
     vec2 uv = vec2(0.5) + plane * radius * 0.49;
@@ -1758,9 +2012,7 @@ vec4 sample_lens1(vec2 uv) {
 
 void main() {
     vec2 ndc = screen_uv * 2.0 - 1.0;
-    float t = tan(radians(fov_y) * 0.5);
-    vec3 dir = normalize(vec3(ndc.x * aspect * t, -ndc.y * t, 1.0));
-    dir = rotY(yaw) * rotX(pitch) * dir;
+    vec3 dir = normalize(view_forward + ndc.x * view_right + ndc.y * view_up);
 
     float front_weight = dot(dir, vec3(0.0, 0.0, 1.0));
     if (front_weight >= 0.0) {
@@ -1801,12 +2053,8 @@ public:
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 2) {
-            std::cerr << "usage: osmo360-player /path/to/video.OSV\n";
-            return 2;
-        }
-
-        const std::string path = argv[1];
+        const AppOptions options = parse_args(argc, argv);
+        const std::string path = options.path;
         if (!std::filesystem::is_regular_file(path)) {
             std::cerr << "not a regular file: " << path << "\n";
             return 2;
@@ -1819,6 +2067,7 @@ int main(int argc, char** argv) {
         if (!movie.next_pair(lens0, lens1, initial_decode)) {
             throw std::runtime_error("Could not decode initial lens frames");
         }
+        AsyncFrameDecoder decoder(movie, options.benchmark ? 6 : 4);
 
         GlfwSession glfw;
         glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
@@ -1826,12 +2075,15 @@ int main(int argc, char** argv) {
         glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
         glfwWindowHint(GLFW_CONTEXT_CREATION_API, GLFW_EGL_CONTEXT_API);
         glfwWindowHint(GLFW_DEPTH_BITS, 24);
+        if (options.benchmark) {
+            glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+        }
         GLFWwindow* window = glfwCreateWindow(1280, 720, "osmo360-player", nullptr, nullptr);
         if (!window) {
             throw std::runtime_error("Could not create GLFW window");
         }
         glfwMakeContextCurrent(window);
-        glfwSwapInterval(1);
+        glfwSwapInterval(options.benchmark ? 0 : 1);
 
         const GLuint program = link_program(vertex_shader, fragment_shader);
         GLuint vao = 0;
@@ -1866,7 +2118,7 @@ int main(int argc, char** argv) {
         double fov_y = 90.0;
         bool paused = false;
         bool eof = false;
-        bool show_all_overlays = true;
+        bool show_all_overlays = !options.benchmark;
         bool show_render_stats = true;
         bool show_orientation = true;
         bool show_playback = true;
@@ -1880,11 +2132,16 @@ int main(int argc, char** argv) {
         bool f5_was_down = false;
         GpuStats gpu_stats;
         FrameTimings timings;
+        BenchmarkStats benchmark;
         auto last = std::chrono::steady_clock::now();
         auto last_gpu_poll = last - std::chrono::seconds(2);
         const MediaInfo& media = movie.media_info();
 
-        std::cerr << "controls: arrows pan/tilt, A/D roll, Q/E fov, Space pause, R reset, F1-F5 overlays, Esc quit\n";
+        if (options.benchmark) {
+            std::cerr << "benchmark: " << options.benchmark_frames << " frames, overlays off, vsync off\n";
+        } else {
+            std::cerr << "controls: arrows pan/tilt, A/D roll, Q/E fov, Space pause, R reset, F1-F5 overlays, Esc quit\n";
+        }
 
         while (!glfwWindowShouldClose(window)) {
             const auto now = std::chrono::steady_clock::now();
@@ -1962,27 +2219,26 @@ int main(int argc, char** argv) {
             }
             pitch = std::clamp(pitch, -1.55, 1.55);
 
+            bool presented_new_frame = false;
             if (!paused) {
-                FrameImage next0;
-                FrameImage next1;
-                DecodeTimings decode_timings;
-                const auto decode_start = std::chrono::steady_clock::now();
-                if (movie.next_pair(next0, next1, decode_timings)) {
-                    const auto decode_done = std::chrono::steady_clock::now();
-                    lens0 = std::move(next0);
-                    lens1 = std::move(next1);
+                FramePair pair;
+                const bool have_pair = options.benchmark ? decoder.wait_pop(pair) : decoder.try_pop(pair);
+                if (have_pair) {
+                    lens0 = std::move(pair.lens0);
+                    lens1 = std::move(pair.lens1);
                     const auto upload_start = std::chrono::steady_clock::now();
                     upload_video_frame(tex0, lens0);
                     upload_video_frame(tex1, lens1);
                     const auto upload_done = std::chrono::steady_clock::now();
-                    timings.decode_ms = std::chrono::duration<double, std::milli>(decode_done - decode_start).count();
-                    timings.demux_ms = decode_timings.demux_ms;
-                    timings.send_ms = decode_timings.send_ms;
-                    timings.receive_ms = decode_timings.receive_ms;
-                    timings.transfer_ms = decode_timings.transfer_ms;
-                    timings.frame_ref_ms = decode_timings.frame_ref_ms;
+                    timings.decode_ms = pair.decode_ms;
+                    timings.demux_ms = pair.decode_timings.demux_ms;
+                    timings.send_ms = pair.decode_timings.send_ms;
+                    timings.receive_ms = pair.decode_timings.receive_ms;
+                    timings.transfer_ms = pair.decode_timings.transfer_ms;
+                    timings.frame_ref_ms = pair.decode_timings.frame_ref_ms;
                     timings.upload_ms = std::chrono::duration<double, std::milli>(upload_done - upload_start).count();
-                } else {
+                    presented_new_frame = true;
+                } else if (decoder.drained()) {
                     eof = true;
                     paused = true;
                     std::cerr << "end of video\n";
@@ -2009,11 +2265,13 @@ int main(int argc, char** argv) {
             glUniform1i(glGetUniformLocation(program, "lens1_layout"), is_interleaved_chroma(lens1.format) ? 1 : 2);
             glUniform1f(glGetUniformLocation(program, "lens0_value_scale"), frame_sample_scale(lens0.format));
             glUniform1f(glGetUniformLocation(program, "lens1_value_scale"), frame_sample_scale(lens1.format));
-            glUniform1f(glGetUniformLocation(program, "yaw"), static_cast<float>(yaw));
-            glUniform1f(glGetUniformLocation(program, "pitch"), static_cast<float>(pitch));
-            glUniform1f(glGetUniformLocation(program, "roll"), static_cast<float>(roll));
-            glUniform1f(glGetUniformLocation(program, "fov_y"), static_cast<float>(fov_y));
-            glUniform1f(glGetUniformLocation(program, "aspect"), height > 0 ? static_cast<float>(width) / height : 1.0f);
+            const double aspect = height > 0 ? static_cast<double>(width) / height : 1.0;
+            const ViewBasis basis = make_view_basis(yaw, pitch, fov_y, aspect);
+            glUniform3f(glGetUniformLocation(program, "view_forward"), basis.forward.x, basis.forward.y, basis.forward.z);
+            glUniform3f(glGetUniformLocation(program, "view_right"), basis.right.x, basis.right.y, basis.right.z);
+            glUniform3f(glGetUniformLocation(program, "view_up"), basis.up.x, basis.up.y, basis.up.z);
+            glUniform1f(glGetUniformLocation(program, "roll_cos"), static_cast<float>(std::cos(roll)));
+            glUniform1f(glGetUniformLocation(program, "roll_sin"), static_cast<float>(std::sin(roll)));
             glBindVertexArray(vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
             check_gl("draw");
@@ -2043,6 +2301,21 @@ int main(int argc, char** argv) {
             glfwSwapBuffers(window);
             const auto swap_done = std::chrono::steady_clock::now();
             timings.swap_ms = std::chrono::duration<double, std::milli>(swap_done - swap_start).count();
+            timings.frame_ms = std::chrono::duration<double, std::milli>(swap_done - now).count();
+            timings.fps = timings.frame_ms > 0.0 ? 1000.0 / timings.frame_ms : 0.0;
+
+            if (options.benchmark && presented_new_frame) {
+                benchmark.add(timings);
+                if (benchmark.frames >= options.benchmark_frames) {
+                    glfwSetWindowShouldClose(window, GLFW_TRUE);
+                }
+            } else if (options.benchmark && eof) {
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
+        }
+
+        if (options.benchmark) {
+            print_benchmark_summary(benchmark, media, timings.video_path);
         }
 
         text.destroy();
