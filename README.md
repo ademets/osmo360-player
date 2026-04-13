@@ -31,3 +31,9 @@ Overlay corners:
 - Top-right: orientation sphere with colored XYZ rings and a viewpoint arrow.
 - Bottom-left: current playback time, total duration, state, and source FPS.
 - Bottom-right: source filename, codec, pixel format, resolution, bitrate, duration, decoder, and audio presence.
+
+## Local benchmark
+
+On a Ryzen 9 5900HS laptop with GeForce RTX 3060 Mobile / Max-Q 6GB, the sample Osmo 360 `.OSV` plays at about 38 FPS using `hevc_cuvid` and the `cpu-yuv-shader p010/p010` path. Overlay snapshot: 26.3 ms/frame, 19.4 ms decode, 5.6 ms upload.
+
+Source video: Osmo 360 dual-fisheye `.OSV`, 2x HEVC Main 10 streams at 3840x3840, 29.97 FPS, about 84.7 Mbps per stream, P010/yuv420p10-derived playback path, 13:10 duration.

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Alexander Demets
+// SPDX-License-Identifier: MIT
+
 #define GLFW_INCLUDE_NONE
 #include <epoxy/gl.h>
 #include <GLFW/glfw3.h>
