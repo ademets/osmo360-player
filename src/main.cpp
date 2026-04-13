@@ -20,12 +20,14 @@ extern "C" {
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <filesystem>
@@ -323,6 +325,9 @@ struct FrameTimings {
     double swap_ms = 0.0;
     double fps = 0.0;
     double video_fps = 0.0;
+    double queue_depth = 0.0;
+    int queue_capacity = 0;
+    int starve_count = 0;
     std::string video_path = "cpu-yuv-shader";
 };
 
@@ -334,6 +339,55 @@ struct DecodeTimings {
     double frame_ref_ms = 0.0;
 };
 
+void add_decode_timings(DecodeTimings& dst, const DecodeTimings& src) {
+    dst.demux_ms += src.demux_ms;
+    dst.send_ms += src.send_ms;
+    dst.receive_ms += src.receive_ms;
+    dst.transfer_ms += src.transfer_ms;
+    dst.frame_ref_ms += src.frame_ref_ms;
+}
+
+struct PacketItem {
+    AVPacket* packet = nullptr;
+    DecodeTimings timings;
+
+    PacketItem() = default;
+    PacketItem(const PacketItem&) = delete;
+    PacketItem& operator=(const PacketItem&) = delete;
+
+    PacketItem(PacketItem&& other) noexcept {
+        *this = std::move(other);
+    }
+
+    PacketItem& operator=(PacketItem&& other) noexcept {
+        if (this != &other) {
+            reset();
+            packet = other.packet;
+            timings = other.timings;
+            other.packet = nullptr;
+            other.timings = {};
+        }
+        return *this;
+    }
+
+    ~PacketItem() {
+        reset();
+    }
+
+    void reset() {
+        if (packet) {
+            av_packet_free(&packet);
+        }
+        timings = {};
+    }
+};
+
+struct DecodedFrameItem {
+    FrameImage frame;
+    DecodeTimings timings;
+    double decode_ms = 0.0;
+};
+
 struct FramePair {
     FrameImage lens0;
     FrameImage lens1;
@@ -341,10 +395,22 @@ struct FramePair {
     double decode_ms = 0.0;
 };
 
+enum class UploadMode {
+    Direct,
+    Pbo
+};
+
+enum class DecodeMode {
+    Sequential,
+    Parallel
+};
+
 struct AppOptions {
     std::string path;
     bool benchmark = false;
     int benchmark_frames = 300;
+    UploadMode upload_mode = UploadMode::Direct;
+    DecodeMode decode_mode = DecodeMode::Sequential;
 };
 
 struct BenchmarkStats {
@@ -379,15 +445,28 @@ struct BenchmarkStats {
     }
 };
 
+struct DecoderQueueStats {
+    int depth = 0;
+    int capacity = 0;
+    uint64_t produced = 0;
+    uint64_t consumed = 0;
+};
+
 struct LiveStatsWindow {
     using Clock = std::chrono::steady_clock;
 
     explicit LiveStatsWindow(Clock::time_point start) : window_start(start) {}
 
-    void add(const FrameTimings& timings, bool presented_new_frame) {
+    void add(const FrameTimings& timings, bool presented_new_frame, bool starved) {
         ++render_frames;
         draw_ms += timings.draw_ms;
         swap_ms += timings.swap_ms;
+        frame_ms += timings.frame_ms;
+        queue_depth_sum += timings.queue_depth;
+        queue_capacity = timings.queue_capacity;
+        if (starved) {
+            ++starve_count;
+        }
         if (presented_new_frame) {
             ++video_frames;
             decode_ms += timings.decode_ms;
@@ -410,7 +489,7 @@ struct LiveStatsWindow {
         result.video_path = path_label;
         result.fps = static_cast<double>(render_frames) / elapsed;
         result.video_fps = static_cast<double>(video_frames) / elapsed;
-        result.frame_ms = render_frames > 0 ? elapsed * 1000.0 / static_cast<double>(render_frames) : 0.0;
+        result.frame_ms = average(frame_ms, render_frames);
         result.draw_ms = average(draw_ms, render_frames);
         result.swap_ms = average(swap_ms, render_frames);
         result.decode_ms = average(decode_ms, video_frames);
@@ -420,6 +499,9 @@ struct LiveStatsWindow {
         result.transfer_ms = average(transfer_ms, video_frames);
         result.frame_ref_ms = average(frame_ref_ms, video_frames);
         result.upload_ms = average(upload_ms, video_frames);
+        result.queue_depth = average(queue_depth_sum, render_frames);
+        result.queue_capacity = queue_capacity;
+        result.starve_count = starve_count;
         reset(now);
         return result;
     }
@@ -440,8 +522,12 @@ private:
         transfer_ms = 0.0;
         frame_ref_ms = 0.0;
         upload_ms = 0.0;
+        frame_ms = 0.0;
         draw_ms = 0.0;
         swap_ms = 0.0;
+        queue_depth_sum = 0.0;
+        queue_capacity = 0;
+        starve_count = 0;
     }
 
     Clock::time_point window_start;
@@ -454,8 +540,12 @@ private:
     double transfer_ms = 0.0;
     double frame_ref_ms = 0.0;
     double upload_ms = 0.0;
+    double frame_ms = 0.0;
     double draw_ms = 0.0;
     double swap_ms = 0.0;
+    double queue_depth_sum = 0.0;
+    int queue_capacity = 0;
+    int starve_count = 0;
 };
 
 struct ViewBasis {
@@ -486,6 +576,69 @@ struct GpuStats {
     double memory_total = 0.0;
     double graphics_clock = 0.0;
     double video_clock = 0.0;
+};
+
+template <typename T>
+class BoundedQueue {
+public:
+    explicit BoundedQueue(std::size_t capacity)
+        : capacity_(std::max<std::size_t>(capacity, 1)) {}
+
+    BoundedQueue(const BoundedQueue&) = delete;
+    BoundedQueue& operator=(const BoundedQueue&) = delete;
+
+    bool push(T item) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        space_ready_.wait(lock, [&] {
+            return closed_ || queue_.size() < capacity_;
+        });
+        if (closed_) {
+            return false;
+        }
+        queue_.push_back(std::move(item));
+        data_ready_.notify_one();
+        return true;
+    }
+
+    bool pop(T& out) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        data_ready_.wait(lock, [&] {
+            return closed_ || !queue_.empty();
+        });
+        if (queue_.empty()) {
+            return false;
+        }
+        out = std::move(queue_.front());
+        queue_.pop_front();
+        space_ready_.notify_one();
+        return true;
+    }
+
+    void close() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+        }
+        data_ready_.notify_all();
+        space_ready_.notify_all();
+    }
+
+    int size() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return static_cast<int>(queue_.size());
+    }
+
+    int capacity() const {
+        return static_cast<int>(capacity_);
+    }
+
+private:
+    std::size_t capacity_ = 1;
+    mutable std::mutex mutex_;
+    std::condition_variable data_ready_;
+    std::condition_variable space_ready_;
+    std::deque<T> queue_;
+    bool closed_ = false;
 };
 
 std::string av_error(int err) {
@@ -577,7 +730,27 @@ int parse_positive_int(const std::string& text, const char* option_name) {
 }
 
 void print_usage() {
-    std::cerr << "usage: osmo360-player [--benchmark[=frames]] /path/to/video.OSV\n";
+    std::cerr << "usage: osmo360-player [--benchmark[=frames]] [--upload=direct|pbo] [--decode=sequential|parallel] /path/to/video.OSV\n";
+}
+
+UploadMode parse_upload_mode(const std::string& text) {
+    if (text == "direct") {
+        return UploadMode::Direct;
+    }
+    if (text == "pbo") {
+        return UploadMode::Pbo;
+    }
+    throw std::runtime_error("invalid upload mode: " + text + " (expected direct or pbo)");
+}
+
+DecodeMode parse_decode_mode(const std::string& text) {
+    if (text == "sequential") {
+        return DecodeMode::Sequential;
+    }
+    if (text == "parallel") {
+        return DecodeMode::Parallel;
+    }
+    throw std::runtime_error("invalid decode mode: " + text + " (expected sequential or parallel)");
 }
 
 AppOptions parse_args(int argc, char** argv) {
@@ -601,6 +774,20 @@ AppOptions parse_args(int argc, char** argv) {
             options.benchmark_frames = parse_positive_int(arg.substr(std::string(benchmark_prefix).size()), "--benchmark");
             continue;
         }
+        constexpr const char* upload_prefix = "--upload=";
+        if (arg.rfind(upload_prefix, 0) == 0) {
+            options.upload_mode = parse_upload_mode(arg.substr(std::string(upload_prefix).size()));
+            continue;
+        }
+        if (arg == "--pbo-upload") {
+            options.upload_mode = UploadMode::Pbo;
+            continue;
+        }
+        constexpr const char* decode_prefix = "--decode=";
+        if (arg.rfind(decode_prefix, 0) == 0) {
+            options.decode_mode = parse_decode_mode(arg.substr(std::string(decode_prefix).size()));
+            continue;
+        }
         if (!arg.empty() && arg[0] == '-') {
             throw std::runtime_error("unknown option: " + arg);
         }
@@ -614,6 +801,26 @@ AppOptions parse_args(int argc, char** argv) {
         throw std::runtime_error("missing input path");
     }
     return options;
+}
+
+const char* upload_mode_name(UploadMode mode) {
+    switch (mode) {
+        case UploadMode::Direct:
+            return "direct";
+        case UploadMode::Pbo:
+            return "pbo";
+    }
+    return "unknown";
+}
+
+const char* decode_mode_name(DecodeMode mode) {
+    switch (mode) {
+        case DecodeMode::Sequential:
+            return "sequential";
+        case DecodeMode::Parallel:
+            return "parallel";
+    }
+    return "unknown";
 }
 
 class StreamDecoder {
@@ -835,7 +1042,67 @@ public:
         return media_info_;
     }
 
+    bool read_packet(PacketItem& out, int& lens) {
+        if (!packet_) {
+            packet_ = av_packet_alloc();
+            if (!packet_) {
+                throw std::runtime_error("Could not allocate AVPacket");
+            }
+        }
+
+        for (;;) {
+            DecodeTimings timings;
+            const auto demux_start = std::chrono::steady_clock::now();
+            const int err = av_read_frame(fmt_, packet_);
+            const auto demux_done = std::chrono::steady_clock::now();
+            timings.demux_ms += std::chrono::duration<double, std::milli>(demux_done - demux_start).count();
+            if (err == AVERROR_EOF) {
+                return false;
+            }
+            check_av(err, "av_read_frame");
+
+            lens = packet_lens(packet_->stream_index);
+            if (lens < 0) {
+                av_packet_unref(packet_);
+                continue;
+            }
+
+            PacketItem item;
+            item.packet = av_packet_alloc();
+            if (!item.packet) {
+                av_packet_unref(packet_);
+                throw std::runtime_error("Could not allocate queued packet");
+            }
+            check_av(av_packet_ref(item.packet, packet_), "av_packet_ref");
+            item.timings = timings;
+            av_packet_unref(packet_);
+            out = std::move(item);
+            return true;
+        }
+    }
+
+    void send_packet(int lens, const AVPacket* packet, DecodeTimings& timings) {
+        decoders_[static_cast<std::size_t>(lens)].send_packet(packet, timings);
+    }
+
+    bool receive_frame(int lens, FrameImage& out, DecodeTimings& timings) {
+        return decoders_[static_cast<std::size_t>(lens)].receive(out, timings);
+    }
+
+    void flush_decoder(int lens) {
+        decoders_[static_cast<std::size_t>(lens)].flush();
+    }
+
 private:
+    int packet_lens(int stream_index) const {
+        for (int i = 0; i < 2; ++i) {
+            if (stream_index == decoders_[static_cast<std::size_t>(i)].stream_index()) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     bool read_decoded_frame(FrameImage& out, int& lens, DecodeTimings& timings) {
         for (;;) {
             for (int i = 0; i < 2; ++i) {
@@ -888,23 +1155,43 @@ private:
 
 class AsyncFrameDecoder {
 public:
-    explicit AsyncFrameDecoder(OsmoMovie& movie, std::size_t max_pairs = 4)
-        : movie_(movie), max_pairs_(std::max<std::size_t>(max_pairs, 1)) {
-        worker_ = std::thread([this] { run(); });
+    explicit AsyncFrameDecoder(OsmoMovie& movie, std::size_t max_pairs = 4, DecodeMode mode = DecodeMode::Sequential)
+        : movie_(movie),
+          max_pairs_(std::max<std::size_t>(max_pairs, 1)),
+          mode_(mode),
+          packet_queue0_(32),
+          packet_queue1_(32),
+          frame_queue0_(8),
+          frame_queue1_(8) {
+        if (mode_ == DecodeMode::Parallel) {
+            demux_thread_ = std::thread([this] { demux_loop(); });
+            decoder0_thread_ = std::thread([this] { decoder_loop(0); });
+            decoder1_thread_ = std::thread([this] { decoder_loop(1); });
+            pairer_thread_ = std::thread([this] { pairer_loop(); });
+        } else {
+            sequential_thread_ = std::thread([this] { sequential_loop(); });
+        }
     }
 
     AsyncFrameDecoder(const AsyncFrameDecoder&) = delete;
     AsyncFrameDecoder& operator=(const AsyncFrameDecoder&) = delete;
 
     ~AsyncFrameDecoder() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stopping_ = true;
+        stop_all();
+        if (demux_thread_.joinable()) {
+            demux_thread_.join();
         }
-        data_ready_.notify_all();
-        space_ready_.notify_all();
-        if (worker_.joinable()) {
-            worker_.join();
+        if (decoder0_thread_.joinable()) {
+            decoder0_thread_.join();
+        }
+        if (decoder1_thread_.joinable()) {
+            decoder1_thread_.join();
+        }
+        if (pairer_thread_.joinable()) {
+            pairer_thread_.join();
+        }
+        if (sequential_thread_.joinable()) {
+            sequential_thread_.join();
         }
     }
 
@@ -916,6 +1203,7 @@ public:
         }
         out = std::move(queue_.front());
         queue_.pop_front();
+        ++consumed_;
         space_ready_.notify_one();
         return true;
     }
@@ -923,11 +1211,12 @@ public:
     bool wait_pop(FramePair& out) {
         std::unique_lock<std::mutex> lock(mutex_);
         data_ready_.wait(lock, [&] {
-            return stopping_ || finished_ || failure_ || !queue_.empty();
+            return stopping_.load() || finished_ || failure_ || !queue_.empty();
         });
         if (!queue_.empty()) {
             out = std::move(queue_.front());
             queue_.pop_front();
+            ++consumed_;
             space_ready_.notify_one();
             return true;
         }
@@ -940,43 +1229,206 @@ public:
         return finished_ && queue_.empty();
     }
 
+    DecoderQueueStats stats() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return {
+            static_cast<int>(queue_.size()),
+            static_cast<int>(max_pairs_),
+            produced_,
+            consumed_
+        };
+    }
+
 private:
-    void run() {
+    void sequential_loop() {
         try {
             for (;;) {
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    if (stopping_) {
-                        return;
-                    }
+                if (stopping_.load()) {
+                    return;
                 }
 
                 FramePair pair;
                 const auto start = std::chrono::steady_clock::now();
                 if (!movie_.next_pair(pair.lens0, pair.lens1, pair.decode_timings)) {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    finished_ = true;
-                    data_ready_.notify_all();
+                    mark_finished();
                     return;
                 }
                 const auto done = std::chrono::steady_clock::now();
                 pair.decode_ms = std::chrono::duration<double, std::milli>(done - start).count();
-
-                std::unique_lock<std::mutex> lock(mutex_);
-                space_ready_.wait(lock, [&] {
-                    return stopping_ || queue_.size() < max_pairs_;
-                });
-                if (stopping_) {
+                if (!push_pair(std::move(pair))) {
                     return;
                 }
-                queue_.push_back(std::move(pair));
-                data_ready_.notify_one();
             }
         } catch (...) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            failure_ = std::current_exception();
-            data_ready_.notify_all();
+            set_failure(std::current_exception());
         }
+    }
+
+    BoundedQueue<PacketItem>& packet_queue(int lens) {
+        return lens == 0 ? packet_queue0_ : packet_queue1_;
+    }
+
+    BoundedQueue<DecodedFrameItem>& frame_queue(int lens) {
+        return lens == 0 ? frame_queue0_ : frame_queue1_;
+    }
+
+    void demux_loop() {
+        try {
+            for (;;) {
+                if (stopping_.load()) {
+                    break;
+                }
+
+                PacketItem packet;
+                int lens = -1;
+                if (!movie_.read_packet(packet, lens)) {
+                    break;
+                }
+                if (lens >= 0 && !packet_queue(lens).push(std::move(packet))) {
+                    break;
+                }
+            }
+            packet_queue0_.close();
+            packet_queue1_.close();
+        } catch (...) {
+            set_failure(std::current_exception());
+        }
+    }
+
+    void decoder_loop(int lens) {
+        try {
+            DecodeTimings pending;
+            bool pending_started = false;
+            auto pending_start = std::chrono::steady_clock::now();
+            PacketItem packet;
+            while (packet_queue(lens).pop(packet)) {
+                if (!pending_started) {
+                    pending_start = std::chrono::steady_clock::now();
+                    pending_started = true;
+                }
+                add_decode_timings(pending, packet.timings);
+                movie_.send_packet(lens, packet.packet, pending);
+                packet.reset();
+                if (!drain_available_frames(lens, pending, pending_started, pending_start)) {
+                    frame_queue(lens).close();
+                    return;
+                }
+            }
+
+            if (!pending_started) {
+                pending_start = std::chrono::steady_clock::now();
+                pending_started = true;
+            }
+            movie_.flush_decoder(lens);
+            drain_available_frames(lens, pending, pending_started, pending_start);
+            frame_queue(lens).close();
+        } catch (...) {
+            set_failure(std::current_exception());
+            frame_queue(lens).close();
+        }
+    }
+
+    bool drain_available_frames(
+        int lens,
+        DecodeTimings& pending,
+        bool& pending_started,
+        std::chrono::steady_clock::time_point& pending_start) {
+        for (;;) {
+            if (!pending_started) {
+                pending_start = std::chrono::steady_clock::now();
+                pending_started = true;
+            }
+
+            FrameImage frame;
+            if (!movie_.receive_frame(lens, frame, pending)) {
+                return true;
+            }
+
+            DecodedFrameItem item;
+            item.frame = std::move(frame);
+            item.timings = pending;
+            item.decode_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - pending_start).count();
+            pending = {};
+            pending_started = false;
+            if (!frame_queue(lens).push(std::move(item))) {
+                return false;
+            }
+        }
+    }
+
+    void pairer_loop() {
+        try {
+            for (;;) {
+                DecodedFrameItem lens0;
+                DecodedFrameItem lens1;
+                if (!frame_queue0_.pop(lens0) || !frame_queue1_.pop(lens1)) {
+                    break;
+                }
+
+                FramePair pair;
+                pair.lens0 = std::move(lens0.frame);
+                pair.lens1 = std::move(lens1.frame);
+                pair.decode_timings = lens0.timings;
+                add_decode_timings(pair.decode_timings, lens1.timings);
+                pair.decode_ms = std::max(lens0.decode_ms, lens1.decode_ms);
+                if (!push_pair(std::move(pair))) {
+                    break;
+                }
+            }
+            mark_finished();
+        } catch (...) {
+            set_failure(std::current_exception());
+        }
+    }
+
+    bool push_pair(FramePair pair) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        space_ready_.wait(lock, [&] {
+            return stopping_.load() || failure_ || queue_.size() < max_pairs_;
+        });
+        if (stopping_.load() || failure_) {
+            return false;
+        }
+        queue_.push_back(std::move(pair));
+        ++produced_;
+        data_ready_.notify_one();
+        return true;
+    }
+
+    void mark_finished() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            finished_ = true;
+        }
+        data_ready_.notify_all();
+        space_ready_.notify_all();
+    }
+
+    void set_failure(std::exception_ptr failure) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!failure_) {
+                failure_ = failure;
+            }
+            finished_ = true;
+        }
+        packet_queue0_.close();
+        packet_queue1_.close();
+        frame_queue0_.close();
+        frame_queue1_.close();
+        data_ready_.notify_all();
+        space_ready_.notify_all();
+    }
+
+    void stop_all() {
+        stopping_.store(true);
+        packet_queue0_.close();
+        packet_queue1_.close();
+        frame_queue0_.close();
+        frame_queue1_.close();
+        data_ready_.notify_all();
+        space_ready_.notify_all();
     }
 
     void rethrow_if_failed() const {
@@ -987,12 +1439,23 @@ private:
 
     OsmoMovie& movie_;
     std::size_t max_pairs_ = 4;
+    DecodeMode mode_ = DecodeMode::Sequential;
     mutable std::mutex mutex_;
     std::condition_variable data_ready_;
     std::condition_variable space_ready_;
     std::deque<FramePair> queue_;
-    std::thread worker_;
-    bool stopping_ = false;
+    BoundedQueue<PacketItem> packet_queue0_;
+    BoundedQueue<PacketItem> packet_queue1_;
+    BoundedQueue<DecodedFrameItem> frame_queue0_;
+    BoundedQueue<DecodedFrameItem> frame_queue1_;
+    std::thread demux_thread_;
+    std::thread decoder0_thread_;
+    std::thread decoder1_thread_;
+    std::thread pairer_thread_;
+    std::thread sequential_thread_;
+    uint64_t produced_ = 0;
+    uint64_t consumed_ = 0;
+    std::atomic<bool> stopping_{false};
     bool finished_ = false;
     std::exception_ptr failure_;
 };
@@ -1049,6 +1512,8 @@ GLuint make_texture() {
 
 struct PlaneTexture {
     GLuint id = 0;
+    std::array<GLuint, 2> pbos{};
+    std::size_t next_pbo = 0;
     int width = 0;
     int height = 0;
     GLenum internal_format = 0;
@@ -1116,11 +1581,19 @@ void destroy_video_textures(GpuFrameTextures& textures) {
             glDeleteTextures(1, &plane.id);
             plane.id = 0;
         }
+        for (GLuint& pbo : plane.pbos) {
+            if (pbo) {
+                glDeleteBuffers(1, &pbo);
+                pbo = 0;
+            }
+        }
+        plane.next_pbo = 0;
     }
 }
 
-void upload_video_frame(GpuFrameTextures& textures, const FrameImage& frame) {
+void upload_video_frame_direct(GpuFrameTextures& textures, const FrameImage& frame) {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     for (int i = 0; i < frame_plane_count(frame.format); ++i) {
         const FramePlaneInfo info = frame_plane_info(frame, i);
         PlaneTexture& plane = textures.planes[static_cast<std::size_t>(i)];
@@ -1172,6 +1645,109 @@ void upload_video_frame(GpuFrameTextures& textures, const FrameImage& frame) {
             info.data);
     }
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+}
+
+void upload_video_frame_pbo(GpuFrameTextures& textures, const FrameImage& frame) {
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    for (int i = 0; i < frame_plane_count(frame.format); ++i) {
+        const FramePlaneInfo info = frame_plane_info(frame, i);
+        PlaneTexture& plane = textures.planes[static_cast<std::size_t>(i)];
+        if (!plane.id) {
+            plane.id = make_texture();
+        }
+
+        glBindTexture(GL_TEXTURE_2D, plane.id);
+        if (plane.width != info.width ||
+            plane.height != info.height ||
+            plane.internal_format != info.internal_format ||
+            plane.pixel_format != info.pixel_format ||
+            plane.pixel_type != info.pixel_type) {
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                static_cast<GLint>(info.internal_format),
+                info.width,
+                info.height,
+                0,
+                info.pixel_format,
+                info.pixel_type,
+                nullptr);
+            plane.width = info.width;
+            plane.height = info.height;
+            plane.internal_format = info.internal_format;
+            plane.pixel_format = info.pixel_format;
+            plane.pixel_type = info.pixel_type;
+        }
+
+        const int row_unit_bytes = info.channels * info.bytes_per_sample;
+        if (info.linesize % row_unit_bytes != 0) {
+            throw std::runtime_error("video plane linesize is not aligned to the pixel format");
+        }
+        const int row_length = info.linesize / row_unit_bytes;
+        if (row_length < info.width) {
+            throw std::runtime_error("video plane linesize is smaller than visible width");
+        }
+        const std::size_t packed_row_bytes = static_cast<std::size_t>(info.width) * static_cast<std::size_t>(row_unit_bytes);
+        const std::size_t packed_size = packed_row_bytes * static_cast<std::size_t>(info.height);
+        if (packed_size == 0) {
+            throw std::runtime_error("video plane has empty upload size");
+        }
+
+        const std::size_t pbo_slot = plane.next_pbo;
+        plane.next_pbo = (plane.next_pbo + 1) % plane.pbos.size();
+        GLuint& pbo = plane.pbos[pbo_slot];
+        if (!pbo) {
+            glGenBuffers(1, &pbo);
+        }
+
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
+        glBufferData(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(packed_size), nullptr, GL_STREAM_DRAW);
+
+        void* mapped = glMapBufferRange(
+            GL_PIXEL_UNPACK_BUFFER,
+            0,
+            static_cast<GLsizeiptr>(packed_size),
+            GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+        if (!mapped) {
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            throw std::runtime_error("failed to map video upload PBO");
+        }
+
+        const auto* src = static_cast<const uint8_t*>(info.data);
+        auto* dst = static_cast<uint8_t*>(mapped);
+        for (int row = 0; row < info.height; ++row) {
+            std::memcpy(
+                dst + static_cast<std::size_t>(row) * packed_row_bytes,
+                src + static_cast<std::size_t>(row) * static_cast<std::size_t>(info.linesize),
+                packed_row_bytes);
+        }
+        if (glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER) != GL_TRUE) {
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            throw std::runtime_error("failed to unmap video upload PBO");
+        }
+
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glTexSubImage2D(
+            GL_TEXTURE_2D,
+            0,
+            0,
+            0,
+            info.width,
+            info.height,
+            info.pixel_format,
+            info.pixel_type,
+            nullptr);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+}
+
+void upload_video_frame(GpuFrameTextures& textures, const FrameImage& frame, UploadMode mode) {
+    if (mode == UploadMode::Pbo) {
+        upload_video_frame_pbo(textures, frame);
+    } else {
+        upload_video_frame_direct(textures, frame);
+    }
 }
 
 void bind_video_textures(const GpuFrameTextures& textures, int first_unit) {
@@ -1621,6 +2197,7 @@ std::vector<std::string> render_stats_lines(const FrameTimings& timings, const G
         "render " + one_decimal(timings.fps) + " fps  video " + one_decimal(timings.video_fps) + " fps",
         "frame " + format_ms(timings.frame_ms),
         "path " + timings.video_path,
+        "q " + one_decimal(timings.queue_depth) + "/" + std::to_string(timings.queue_capacity) + "  starve " + std::to_string(timings.starve_count),
         "decode " + format_ms(timings.decode_ms) + "  upload " + format_ms(timings.upload_ms),
         "demux " + format_ms(timings.demux_ms) + "  send " + format_ms(timings.send_ms),
         "recv " + format_ms(timings.receive_ms) + "  xfer " + format_ms(timings.transfer_ms),
@@ -2154,13 +2731,13 @@ int main(int argc, char** argv) {
         }
 
         OsmoMovie movie(path);
-        FrameImage lens0;
-        FrameImage lens1;
-        DecodeTimings initial_decode;
-        if (!movie.next_pair(lens0, lens1, initial_decode)) {
+        AsyncFrameDecoder decoder(movie, options.benchmark ? 6 : 4, options.decode_mode);
+        FramePair initial_pair;
+        if (!decoder.wait_pop(initial_pair)) {
             throw std::runtime_error("Could not decode initial lens frames");
         }
-        AsyncFrameDecoder decoder(movie, options.benchmark ? 6 : 4);
+        FrameImage lens0 = std::move(initial_pair.lens0);
+        FrameImage lens1 = std::move(initial_pair.lens1);
 
         GlfwSession glfw;
         glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
@@ -2191,8 +2768,8 @@ int main(int argc, char** argv) {
         GpuFrameTextures tex1;
         init_video_textures(tex0);
         init_video_textures(tex1);
-        upload_video_frame(tex0, lens0);
-        upload_video_frame(tex1, lens1);
+        upload_video_frame(tex0, lens0, options.upload_mode);
+        upload_video_frame(tex1, lens1, options.upload_mode);
         check_gl("initial texture upload");
         OverlayRenderer overlay;
         OrientationRenderer orientation;
@@ -2251,7 +2828,9 @@ int main(int argc, char** argv) {
             const double input_dt = std::chrono::duration<double>(now - last).count();
             last = now;
             timings = FrameTimings{};
-            timings.video_path = "cpu-yuv-shader " + frame_format_name(lens0.format) + "/" + frame_format_name(lens1.format);
+            timings.video_path = std::string("cpu-yuv-shader/") + upload_mode_name(options.upload_mode)
+                + "/" + decode_mode_name(options.decode_mode) + " "
+                + frame_format_name(lens0.format) + "/" + frame_format_name(lens1.format);
 
             glfwPollEvents();
             if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
@@ -2316,6 +2895,7 @@ int main(int argc, char** argv) {
             pitch = std::clamp(pitch, -1.55, 1.55);
 
             bool presented_new_frame = false;
+            bool decode_starved = false;
             if (!paused) {
                 FramePair pair;
                 const bool have_pair = options.benchmark ? decoder.wait_pop(pair) : decoder.try_pop(pair);
@@ -2323,8 +2903,8 @@ int main(int argc, char** argv) {
                     lens0 = std::move(pair.lens0);
                     lens1 = std::move(pair.lens1);
                     const auto upload_start = std::chrono::steady_clock::now();
-                    upload_video_frame(tex0, lens0);
-                    upload_video_frame(tex1, lens1);
+                    upload_video_frame(tex0, lens0, options.upload_mode);
+                    upload_video_frame(tex1, lens1, options.upload_mode);
                     const auto upload_done = std::chrono::steady_clock::now();
                     timings.decode_ms = pair.decode_ms;
                     timings.demux_ms = pair.decode_timings.demux_ms;
@@ -2338,8 +2918,14 @@ int main(int argc, char** argv) {
                     eof = true;
                     paused = true;
                     std::cerr << "end of video\n";
+                } else {
+                    decode_starved = true;
                 }
             }
+            const DecoderQueueStats queue_stats = decoder.stats();
+            timings.queue_depth = static_cast<double>(queue_stats.depth);
+            timings.queue_capacity = queue_stats.capacity;
+            timings.starve_count = decode_starved ? 1 : 0;
 
             if (std::chrono::duration<double>(now - last_gpu_poll).count() >= 1.0) {
                 gpu_stats = poll_gpu_stats();
@@ -2403,7 +2989,7 @@ int main(int argc, char** argv) {
             timings.video_fps = presented_new_frame && timings.frame_ms > 0.0 ? timings.fps : 0.0;
             raw_overlay_timings = timings;
             if (!options.benchmark) {
-                live_stats.add(timings, presented_new_frame);
+                live_stats.add(timings, presented_new_frame, decode_starved);
                 if (live_stats.ready(swap_done)) {
                     overlay_timings = live_stats.publish(swap_done, timings.video_path);
                 }
